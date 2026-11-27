@@ -126,6 +126,7 @@ def test_notify_settings_and_clip() -> None:
         "watches": True,
         "system": True,
         "news": False,
+        "terminal": True,
     }
     got = notify_settings({"run_done": False, "water": "yes", "other": True})
     assert got == {
@@ -136,6 +137,7 @@ def test_notify_settings_and_clip() -> None:
         "watches": True,
         "system": True,
         "news": False,
+        "terminal": True,
     }
     assert clip("  a \n b  ", 80) == "a b"
     assert clip("x" * 100, 80) == "x" * 79 + "…"
@@ -516,6 +518,57 @@ async def test_a_failed_model_switch_is_pushed(rig: Rig) -> None:
 
 
 @pg
+async def test_the_end_of_a_command_goes_to_the_phones_only(h: Harness) -> None:
+    """T6: FCM to the phones with `notify.terminal`; never to a socket - the desktop app
+    is where the command ran - and nothing of the command in the log table."""
+    google = FakeGoogle()
+    presence = Presence()
+    push = PushService(h.db, client_for(google), presence, run_done_min_s=0,
+                       approval_delay_s=0.05, socket_push=True)  # fmt: skip
+    await _device(h.db, "pixel", "fcm-pixel")
+    await _device(h.db, "quiet", "fcm-quiet", terminal=False)
+    desk = await _device(h.db, "desk", None)
+    on_desk = presence.enter(desk)
+    await push.start()
+    try:
+        push.terminal(
+            {"id": "4242-1", "exit_code": 1, "duration_s": 134, "command": "flutter test " * 20,
+             "session": "delve-1", "window": "0", "terminal": "tmux", "tty": "pts/3",
+             "cwd": "~/delve-app", "note": None, "ended_at": "2026-11-27T22:00:00+00:00"}
+        )  # fmt: skip
+        push.terminal(
+            {"id": "77-3", "exit_code": 0, "duration_s": 21, "command": None, "session": None,
+             "window": None, "terminal": "kitty", "tty": "pts/8", "cwd": "~", "note": "done",
+             "ended_at": "2026-11-27T22:01:00+00:00"}
+        )  # fmt: skip
+        async with asyncio.timeout(5):
+            await push.drain()
+        first, second = google.sends
+        assert first["token"] == second["token"] == "fcm-pixel"
+        assert first["android"]["priority"] == "HIGH" and "collapse_key" not in first["android"]
+        assert first["data"] == {
+            "kind": "terminal", "id": "4242-1", "exit_code": "1", "duration_s": "134",
+            "command": first["data"]["command"],
+            "session": "delve-1", "window": "0", "terminal": "tmux", "tty": "pts/3",
+            "cwd": "~/delve-app", "note": "", "ended_at": "2026-11-27T22:00:00+00:00",
+        }  # fmt: skip
+        assert len(first["data"]["command"]) == 120 and first["data"]["command"].endswith("…")
+        assert second["data"] == {
+            "kind": "terminal", "id": "77-3", "exit_code": "0", "duration_s": "21",
+            "command": "", "session": "", "window": "", "terminal": "kitty", "tty": "pts/8",
+            "cwd": "~", "note": "done", "ended_at": "2026-11-27T22:01:00+00:00",
+        }  # fmt: skip
+        assert on_desk.outbox.empty()
+        async with h.db() as s:
+            rows = (await s.execute(select(PushLog).order_by(PushLog.id))).scalars().all()
+        assert [(r.kind, r.ref_id, r.ok) for r in rows] == [
+            ("terminal", "4242-1", True), ("terminal", "77-3", True),
+        ]  # fmt: skip
+    finally:
+        await push.close()
+
+
+@pg
 async def test_a_news_story_is_pushed_to_who_asked(rig: Rig) -> None:
     async with rig.h.db() as s:
         s.add(NewsTopic(id="tech", name="Tech"))
@@ -659,6 +712,7 @@ def test_devices_me_notify(client: TestClient, token: str) -> None:
         "watches": True,
         "system": True,
         "news": False,
+        "terminal": True,
     }
 
     r = client.patch(
@@ -673,6 +727,7 @@ def test_devices_me_notify(client: TestClient, token: str) -> None:
         "watches": True,
         "system": True,
         "news": False,
+        "terminal": True,
     }
     r = client.patch("/api/v1/devices/me", headers=_auth(token), json={"notify": {"water": True}})
     assert r.json()["notify"]["run_done"] is False and r.json()["notify"]["water"] is True

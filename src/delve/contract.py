@@ -34,6 +34,8 @@ from delve.db.models import (
     WatchItem,
 )
 from delve.inbox import item_out as inbox_item_out
+from delve.jobs import Job, job_out
+from delve.jobs import settings_out as jobs_settings_out
 from delve.llama import Props
 from delve.mirror import mirror_out
 from delve.news import item_out as news_item_out
@@ -238,6 +240,14 @@ def shapes() -> dict[str, Any]:
             "approvals": True,
             "updated_at": True,
         },
+        # T6 (API 25): GET /api/v1/jobs -> {data: [job], updated_at}: the commands running
+        # in the operator's terminals for at least show_after_s seconds. command: null when
+        # typed with a leading space; session, window: null outside tmux; done, total,
+        # note, progress_at: null until the command says how far it is (delve-progress);
+        # eta_at: null without a total or a pace
+        "job": _keys(job_out(Job("i", "c", "s", "w", "t", "y", "d", started=1.0, seen=1.0))),
+        # GET and PATCH /api/v1/jobs/settings (seconds: 10..600)
+        "jobs_settings": _keys(jobs_settings_out(None)),
         "stats_gpu": {
             **_keys({"index": 0, "name": "n"}),
             "power": "stats_series",

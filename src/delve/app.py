@@ -17,6 +17,7 @@ from delve import API_REVISION, REVISION, __version__
 from delve.api import attachments as attachments_api
 from delve.api import devices, rest, ws
 from delve.api import inbox as inbox_api
+from delve.api import jobs as jobs_api
 from delve.api import mirror as mirror_api
 from delve.api import news as news_api
 from delve.api import persona as persona_api
@@ -32,6 +33,7 @@ from delve.db.session import make_engine, make_sessionmaker, ping
 from delve.events import EventHub
 from delve.hermes.client import HermesClient, ThinkingRoute
 from delve.inbox import InboxService
+from delve.jobs import JobsService
 from delve.llama import LlamaClient
 from delve.mirror import MirrorService
 from delve.news import NewsService
@@ -174,6 +176,8 @@ def create_app(
         )
         app.state.news = news
         app.state.inbox = InboxService(sessionmaker, hub, switch=lambda: system.switch)
+        jobs = JobsService(sessionmaker, hub, push=push.terminal)
+        app.state.jobs = jobs
 
         async def side_work() -> bool:
             """Between runs: a watcher's verdict first (it may be a hit), then News."""
@@ -189,6 +193,7 @@ def create_app(
             await attachments.start()
             await watches.start()
             await news.start()
+            await jobs.start()
         log.info(
             "startup",
             extra={"version": __version__, "bind": settings.bind, "push": push.fcm is not None},
@@ -197,6 +202,7 @@ def create_app(
             yield
         finally:
             app.state.mirror.close()  # first: a waiting poll of the agent ends here
+            await jobs.close()
             await news.close()
             await watches.close()
             await attachments.close()
@@ -235,6 +241,7 @@ def create_app(
     app.include_router(persona_api.router)
     app.include_router(news_api.router)
     app.include_router(inbox_api.router)
+    app.include_router(jobs_api.router)
     app.include_router(ws.router)
 
     @app.get("/api/v1/health")

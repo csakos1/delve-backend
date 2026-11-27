@@ -27,6 +27,12 @@ Kinds (every value is a string, as FCM requires):
   `sources` (API 20: the story's sources, itself included). At most
   `push_max` a day, never between 22:00 and the digest time (the NewsService decides);
   to devices with `notify.news` (off until the app has its channel, N2).
+* `terminal` (T6, API 25) - a command in one of the operator's terminals ended
+  (`delve.jobs`): `id, exit_code, duration_s`, `command` (at most 120 characters; empty
+  when it was typed with a leading space or `command_in_push` is off), `session, window`
+  (tmux; empty outside it), `terminal, tty, cwd, note` (the command's last progress note),
+  `ended_at`. To devices with `notify.terminal`, **phones only**: never on a socket (the
+  desktop app is where the command ran).
 
 Priority: every kind goes as HIGH. A NORMAL message waits while the phone dozes -
 screen off, lying still - until a maintenance window or until it wakes, so a 08:52 water
@@ -93,6 +99,7 @@ NOTIFY_DEFAULTS: Mapping[str, bool] = {
     "watches": True,
     "system": True,
     "news": False,
+    "terminal": True,
 }
 ANSWERABLE = frozenset({"pending", "expired_in_hermes"})
 COMMAND_CHARS = 80  # N5: the notification shows the start of the command
@@ -106,6 +113,8 @@ CARD_TTL_S = 12 * 3600
 WATCH_TTL_S = 24 * 3600
 NEWS_TTL_S = 12 * 3600
 SYSTEM_TTL_S = 6 * 3600
+TERMINAL_TTL_S = 2 * 3600
+TERMINAL_COMMAND_CHARS = 120
 WATCH_TITLE_CHARS = 120
 WATCH_REASON_CHARS = 240
 # a card read from history (first ingest, a replaced file) is not news
@@ -403,7 +412,7 @@ def _fcm_error_code(r: httpx.Response) -> str:
 
 @dataclass(frozen=True, slots=True)
 class _Job:
-    kind: str  # "approval" | "run" | "card" | "watch" | "system" | "news"
+    kind: str  # "approval" | "run" | "card" | "watch" | "system" | "news" | "terminal"
     ref: str
     delay_s: float = 0.0
 
@@ -471,6 +480,12 @@ class PushService:
             ref = json.dumps({"state": state, "to": to, "back": back, "at": at})
             self._queue.put_nowait(_Job("system", ref))
 
+    def terminal(self, job: Mapping[str, Any]) -> None:
+        """A command in a terminal ended (T6); called by the JobsService. The command's
+        text travels in the queue only: nothing of it is stored or logged."""
+        if self.fcm is not None:
+            self._queue.put_nowait(_Job("terminal", json.dumps(dict(job))))
+
     async def start(self) -> None:
         if self.enabled and self._task is None:
             self._task = asyncio.create_task(self._worker(), name="push")
@@ -504,12 +519,16 @@ class PushService:
                     await self._system(job.ref)
                 elif job.kind == "news":
                     await self._news(job.ref)
+                elif job.kind == "terminal":
+                    await self._terminal(job.ref)
                 else:
                     await self._run_done(job.ref)
             except asyncio.CancelledError:
                 raise
             except Exception:
-                log.exception("push failed", extra={"kind": job.kind, "ref": job.ref})
+                # a terminal job's ref is the command itself: not for the log
+                ref = "" if job.kind == "terminal" else job.ref
+                log.exception("push failed", extra={"kind": job.kind, "ref": ref})
             finally:
                 self._queue.task_done()
 
@@ -679,6 +698,27 @@ class PushService:
             collapse_key="llama-switch",
         )  # fmt: skip
 
+    async def _terminal(self, ref: str) -> None:
+        d = json.loads(ref)
+        data = {
+            "kind": "terminal",
+            "id": str(d["id"]),
+            "exit_code": str(d["exit_code"]),
+            "duration_s": str(d["duration_s"]),
+            "command": clip(d.get("command"), TERMINAL_COMMAND_CHARS),
+            "session": clip(d.get("session"), 64),
+            "window": clip(d.get("window"), 64),
+            "terminal": clip(d.get("terminal"), 64),
+            "tty": clip(d.get("tty"), 64),
+            "cwd": clip(d.get("cwd"), 120),
+            "note": clip(d.get("note"), 80),
+            "ended_at": str(d.get("ended_at") or ""),
+        }
+        await self._send(
+            "terminal", "terminal", data["id"], data, high=True, ttl_s=TERMINAL_TTL_S,
+            collapse_key=None, sockets=False,
+        )  # fmt: skip
+
     async def _send(
         self,
         setting: str,
@@ -689,6 +729,7 @@ class PushService:
         high: bool,
         ttl_s: int,
         collapse_key: str | None,
+        sockets: bool = True,
     ) -> None:
         async with self._sm() as s:
             rows = (
@@ -701,7 +742,7 @@ class PushService:
         ]
         for dev_id, tok in targets:
             if tok is None:
-                if self._socket:
+                if self._socket and sockets:
                     await self._to_socket(dev_id, kind, ref, data)
                 continue
             if self.fcm is None:

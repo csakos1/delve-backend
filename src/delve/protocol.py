@@ -87,6 +87,9 @@ SERVER_EVENTS: Mapping[str, frozenset[str]] = {
     # what enters or leaves by itself comes with its own event: approval.*, watch.item,
     # news.updated, system.updated, schedule.updated)
     "inbox.updated": frozenset({"open", "updated_at"}),
+    # T6 (API 25): the commands running in the operator's terminals changed (the app
+    # re-reads GET /api/v1/jobs; nothing of a command is in the event)
+    "jobs.updated": frozenset({"running", "updated_at"}),
     "error": frozenset({"code", "message", "ref_id"}),
 }
 

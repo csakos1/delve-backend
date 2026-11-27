@@ -1,5 +1,5 @@
 {
-  "api_revision": 24,
+  "api_revision": 25,
   "rest": [
     {
       "method": "GET",
@@ -81,6 +81,11 @@
       "query": []
     },
     {
+      "method": "POST",
+      "path": "/api/v1/desk/jobs",
+      "query": []
+    },
+    {
       "method": "GET",
       "path": "/api/v1/desk/next",
       "query": [
@@ -130,6 +135,21 @@
     {
       "method": "POST",
       "path": "/api/v1/inbox/undo",
+      "query": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/jobs",
+      "query": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/jobs/settings",
+      "query": []
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/jobs/settings",
       "query": []
     },
     {
@@ -856,6 +876,26 @@
       "approvals": true,
       "updated_at": true
     },
+    "job": {
+      "command": true,
+      "cwd": true,
+      "done": true,
+      "eta_at": true,
+      "id": true,
+      "note": true,
+      "progress_at": true,
+      "session": true,
+      "started_at": true,
+      "terminal": true,
+      "total": true,
+      "tty": true,
+      "window": true
+    },
+    "jobs_settings": {
+      "command_in_push": true,
+      "notify_after_s": true,
+      "show_after_s": true
+    },
     "stats_gpu": {
       "index": true,
       "name": true,
@@ -1014,6 +1054,10 @@
       ],
       "inbox.updated": [
         "open",
+        "updated_at"
+      ],
+      "jobs.updated": [
+        "running",
         "updated_at"
       ],
       "message.created": [

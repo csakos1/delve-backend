@@ -126,6 +126,7 @@ class Notify(BaseModel):
     watches: StrictBool | None = None
     system: StrictBool | None = None
     news: StrictBool | None = None
+    terminal: StrictBool | None = None
 
 
 class DevicePatch(BaseModel):

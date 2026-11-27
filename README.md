@@ -44,6 +44,7 @@ fixtures) lives in [`delve-infra`](https://github.com/csakos1/delve-infra).
 | 20 | News for the app (N2, API 17-20): the News page's sections by topic, a score floor for the lists; the Dashboard block shows only stories scored 5 or more; a feed's newest story and a pushed story's number of sources for News settings and the notification (API 20) | done |
 | 21 | Pushes on the WebSocket for devices without an FCM token (the Linux desktop app, L3): the connection frame `push` with the same data | done |
 | 22 | News texts for more stories (N4b, API 24): every story of the last day scored 6 or more; a failed article tried from the story's merged items; a summary from the feed's excerpt when no article came (`summary_basis`, `text_publisher`) | done |
+| 23 | Running commands (T6, API 25): the shell hook's reports with the desktop agent's token, the list for the apps (`GET /api/v1/jobs`, `jobs.updated`), progress and the time left, the push `terminal` at a command's end (phones only), `notify.terminal`, the thresholds as settings; nothing of a command is stored | done |
 
 ## Development
 
@@ -166,6 +167,10 @@ the desktop agent's instead.
 | `GET` | `/api/v1/mirror` | `{desk: {connected, last_seen_s}}`: is the desktop agent fetching |
 | `GET` | `/api/v1/desk/next?wait=` | the desktop agent's token: `{commands: [...]}`, waits up to `wait` seconds (0-30, default 25) for the first one |
 | `GET` | `/api/v1/desk/icon/{icon}` | the desktop agent's token: an app's icon (`image/png`) by the name a `notify.show` carries; 404 `icon_not_found` once it is no longer kept |
+| `POST` | `/api/v1/desk/jobs` | the desktop agent's token: `{event: running\|progress\|done, id, …}` from the shell hook → `{ok}`; see "Running commands" |
+| `GET` | `/api/v1/jobs` | `{data: [job], updated_at}`: the commands running in the operator's terminals for at least `show_after_s` seconds, the oldest first |
+| `GET` | `/api/v1/jobs/settings` | `jobs_settings`: `{show_after_s, notify_after_s, command_in_push}` |
+| `PATCH` | `/api/v1/jobs/settings` | any of them (seconds: 10-600) → `jobs_settings`; 422 `invalid_value` |
 | `GET` | `/api/v1/persona` | `persona`: the personal profile as it is now; see "Personal profile" |
 | `PUT` | `/api/v1/persona/profile` | `{sections: [{title, text, general?}]}` (at most 12, a text of at most 4000 characters) replaces the core → `persona`; 503 `persona_no_store`, `persona_not_writable` |
 | `PUT` | `/api/v1/persona/topics/{name}` | `{title, summary?, text, general?}` creates or replaces a topic file (`name`: lowercase letters, digits, `-`) → `persona`; 409 `too_many_topics` |
@@ -215,7 +220,8 @@ Server events: `conversation.created`, `conversation.updated`, `message.created`
 `approval.request`, `approval.updated`, `reasoning.final`, `context.updated`,
 `health.status`, `card.new`, `system.updated`, `schedule.updated`, `schedule.deleted` (`{id}`),
 `watch.updated`, `watch.item`, `news.updated` (`{new, texts, updated_at}`),
-`inbox.updated` (`{open, updated_at}`), `error`, plus `keepalive` every 20 s, and
+`inbox.updated` (`{open, updated_at}`), `jobs.updated` (`{running, updated_at}`, API 25),
+`error`, plus `keepalive` every 20 s, and
 `push` (API 21, see "Push notifications") on the socket of a device without an FCM token. Close codes: 4400 protocol error, 4401 unauthorized,
 4408 hello timeout or slow consumer.
 
@@ -547,6 +553,7 @@ needs outbound HTTPS for this (delve-infra drop-in `delve-backend.service.d/fcm.
 | `watch` | `change` (`hit`/`available`), `slug, name, item` (the `watch_item` id), `item_id, title` (≤ 120), `price, reason` (≤ 240), `url, reserved` (`true`/`false`) | a watcher's hit, and a reserved hit that became available, to devices with `notify.watches` (on by default); high priority, collapse key `watch:<slug>:<item_id>`, TTL 24 h |
 | `news` | `item` (the `news_item` id), `title` (≤ 120), `publisher, topic` (its name), `why` (≤ 240), `url, score`, `sources` (the number of its sources, itself included; API 20) | a must-read story (see "News"), to devices with `notify.news` (off by default; the app's Settings → Notifications → News); high priority, collapse key `news:<item>`, TTL 12 h |
 | `system` | `event` (`switch_failed`/`switch_down`), `to`, `back` (model names as shown; `back` empty when there was nothing to go back to), `at` | a model switch that did not work: the previous model is loaded again (`switch_failed`) or llama-server is not running (`switch_down`), to devices with `notify.system` (on by default); high priority, collapse key `llama-switch`, TTL 6 h |
+| `terminal` | `id, exit_code, duration_s`, `command` (≤ 120; empty when typed with a leading space or `command_in_push` is off), `session, window` (tmux; empty outside it), `terminal, tty, cwd`, `note` (the command's last progress note), `ended_at` | a command in one of the operator's terminals ended after at least `notify_after_s` seconds (see "Running commands"; API 25), to devices with `notify.terminal` (on by default) **that have an FCM token** - never on a socket; high priority, no collapse key, TTL 2 h |
 | `run_done` | `conversation_id, run_id, title, status` (`completed`/`failed`), `preview` (≤ 120 chars) | for runs of at least `PUSH_RUN_DONE_MIN_S` (20 s; scheduled runs always; a shorter one is logged as `run_done not pushed: short run`); the app shows nothing while it is in the foreground; high priority |
 
 Every kind goes with high priority: a normal-priority message waits while the phone
@@ -554,7 +561,7 @@ dozes and arrives only when it wakes (or the app is opened).
 
 `title` is Hermes' title, else the conversation's first message. A new approval waits 1 s
 before it is pushed (a follow-up run's approval is answered automatically within
-milliseconds). Each device chooses with `notify` (`approvals`, `run_done`, `water`, `brief`, `watches`, `system`, `news`); revoked devices get nothing.
+milliseconds). Each device chooses with `notify` (`approvals`, `run_done`, `water`, `brief`, `watches`, `system`, `news`, `terminal`); revoked devices get nothing.
 Whether the phone has a socket open does not matter: a phone locked a moment ago may
 still look connected here for up to a minute (its close never arrived), so the log line
 `push sent` only reports it (`socket`, live while a frame arrived within 60 s). An
@@ -607,8 +614,45 @@ A waiting poll ends within a second when the server is told to stop, so the agen
 request does not hold up a restart.
 
 The agent's token is a device with the role `desk`
-(`sudo delve token create --name desk --role desk`); it opens these two routes. The
-app's routes and the WebSocket answer it like an unknown token.
+(`sudo delve token create --name desk --role desk`); it opens these two routes and
+`POST /api/v1/desk/jobs` (below). The app's routes and the WebSocket answer it like an
+unknown token.
+
+### Running commands
+
+*(T6, API 25.)* The zsh hook of delve-infra (`shell/delve-term.zsh` with `bin/delve-term`)
+reports the commands of the operator's terminals - every zsh, in tmux or not - with the
+desktop agent's token, to the loopback: `POST /api/v1/desk/jobs`.
+
+| `event` | Body beside `event` and `id` | When |
+|---|---|---|
+| `running` | `started_at` (seconds since the epoch), `command?, session?, window?, terminal?, tty?, cwd?` | once the command ran 10 s, then every minute while it runs (the same body: a restarted backend learns it again) |
+| `progress` | `done?, total?, note?` (`done` or `note`; `total` only with `done`) | from the command itself: `delve-progress 37/120 [note]` |
+| `done` | as `running`, plus `exit_code` (0-255), `duration_s` | the command ended |
+
+`id` names one run of one command (`[A-Za-z0-9_.:-]{4,64}`; the hook uses the shell's pid
+and a counter). `command` is cut to 200 characters and one line; it is left out for a
+command typed with a leading space. Outside tmux `session` and `window` are missing and
+`terminal` names the emulator (`kitty`, `ssh`, …).
+
+**The apps** see a command once it ran `show_after_s` seconds (default 15):
+`GET /api/v1/jobs` → `{data: [job], updated_at}`; `jobs.updated` says the list changed
+(a command appeared or left at once; progress at most once a second) and carries nothing
+of a command. `job`: `id, command, session, window, terminal, tty, cwd, started_at`, and
+from its progress `done, total, note, progress_at, eta_at` - null until it reports;
+`eta_at` is the end at the pace since the first reading (null without a total).
+
+**The end** of a command that ran at least `notify_after_s` seconds (default 20) is pushed
+to the phones (`kind: terminal`, "Push notifications"); `command_in_push: false` keeps the
+text out of the push (the apps' list still has it). No push for a command the operator
+ended at the keyboard: exit code 130 (Ctrl+C) or 148 (Ctrl+Z). The app decides what to show: nothing
+while it is in the foreground on that very terminal tab.
+
+Nothing is stored but the three settings (`system_state`, key `jobs`). The list lives in
+memory (at most 50 commands); a command whose shell went away without a `done` leaves it
+3 minutes after its last heartbeat, without a push; a heartbeat that arrives after the
+`done` is ignored. The log lines (`job running`, `job done`, `jobs dropped without an
+end`) carry counts and durations, never a command; `push_log` keeps the kind and the id.
 
 ### Personal profile
 
