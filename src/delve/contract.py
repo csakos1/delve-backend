@@ -37,6 +37,18 @@ from delve.inbox import item_out as inbox_item_out
 from delve.jobs import Job, job_out
 from delve.jobs import settings_out as jobs_settings_out
 from delve.llama import Props
+from delve.machine import (
+    disk_out,
+    disks_out,
+    errors_out,
+    failed_out,
+    filesystem_out,
+    group_out,
+    log_out,
+    machine_out,
+    units_out,
+    watched_out,
+)
 from delve.mirror import mirror_out
 from delve.news import item_out as news_item_out
 from delve.news import other_out as news_other_out
@@ -103,6 +115,7 @@ def shapes() -> dict[str, Any]:
         incidents=[{"id": "i", "state": "detected"}],
         updates=card, water=card,
         system={"llama": {"status": "running"}, "hermes": {"status": "ok"}},
+        machine=_machine(),
     )  # fmt: skip
     watch = Watch(slug="s", name="n", source="page", url="https://x.example/", filters={},
                   stop_after_hit=False, schedule="every 4h", def_hash="0", defined_at=_T,
@@ -123,6 +136,9 @@ def shapes() -> dict[str, Any]:
     brief_keys["water"] = {k: True for k in sorted(brief["water"])} if brief["water"] else True
     brief_keys["incidents"] = "brief_incident[]"
     brief_keys["missing"] = "string[]"
+    for k in ("units_down", "units_failed", "error_sources"):
+        brief_keys["machine"][k] = "string[]"
+    brief_keys["machine"]["disks"] = "brief_disk[]"
     return {
         "conversation": _keys(conversation_out(conv)),
         "message": {**_keys(message_out(msg)), "attachments": "attachment[]"},
@@ -151,6 +167,9 @@ def shapes() -> dict[str, Any]:
         # B4: the `payload` of a `brief` card (water: null when there was no reading)
         "brief_payload": brief_keys,
         "brief_incident": _keys(brief["incidents"][0]),
+        # C1 (API 26): `machine` of the brief is null when the helper could not be asked
+        # ("machine" is in `missing` then); reasons: as machine_disk
+        "brief_disk": {**_keys(brief["machine"]["disks"][0]), "reasons": "string[]"},
         # B5: GET /api/v1/stats (points: one per bucket, v null without data)
         "stats": _stats_keys(),
         "stats_series": _keys({k: v for k, v in _stats()["generation"].items() if k != "points"})
@@ -248,11 +267,70 @@ def shapes() -> dict[str, Any]:
         "job": _keys(job_out(Job("i", "c", "s", "w", "t", "y", "d", started=1.0, seen=1.0))),
         # GET and PATCH /api/v1/jobs/settings (seconds: 10..600)
         "jobs_settings": _keys(jobs_settings_out(None)),
+        **_machine_shapes(),
         "stats_gpu": {
             **_keys({"index": 0, "name": "n"}),
             "power": "stats_series",
             "temp": "stats_series",
         },
+    }
+
+
+_BTRFS = {"devices": ["sda1"], "data": {}, "metadata": {}, "errors": {"read_errs": 0}}
+_DISK = {"name": "sda", "transport": "sata", "mounted": True, "smart": {"pending": 1}}
+
+
+def _machine() -> dict[str, Any]:
+    units = units_out({"scopes": [{"scope": "system"}]}, None, 1.0)
+    disks = disks_out(
+        {"filesystems": [{"source": "/dev/sda1", "mount": "/"}], "btrfs": [_BTRFS],
+         "disks": [_DISK]}, None, 1.0,
+    )  # fmt: skip
+    return machine_out(units, disks, errors_out({"groups": [{"source": "s"}]}, None, 1.0))
+
+
+def _machine_shapes() -> dict[str, Any]:
+    """C1 (API 26). state: ok | warn | alert | unknown everywhere. GET /api/v1/machine ->
+    machine; `machine.state` is the worse of units and disks - the journal's errors and
+    a disk without a mounted file system (counted in disks.unused_attention) never
+    change it. error: null, or why the helper did not answer for that part
+    ("unknown_verb": a helper older than this API)."""
+    view = _keys(_machine())
+    view["units"]["scopes"] = "machine_scope[]"
+    view["disks"]["filesystems"] = "machine_filesystem[]"
+    view["disks"]["disks"] = "machine_disk[]"
+    view["errors"]["top"] = "machine_error_top[]"
+    scope = _keys(_machine()["units"]["scopes"][0])
+    scope.update(failed="machine_failed_unit[]", watched="machine_unit[]")
+    fs = _keys(filesystem_out({"source": "/dev/sda1", "mount": "/"}, [_BTRFS]))
+    # mounts: every mount point of the device (btrfs subvolumes); btrfs: null for another
+    # file system; reasons: space_low | space_critical | btrfs_errors | metadata_low
+    fs.update(mounts="string[]", reasons="string[]")
+    disk = _keys(disk_out(_DISK))
+    # reasons: dead | no_smart | unreadable | smart_failed | critical_warning | spare_low |
+    # worn_out | wear_high | pending_sectors | uncorrectable | reallocated | read_errors |
+    # hot; smart: null until delve-smart.service ran
+    disk["reasons"] = "string[]"
+    errors = _keys(errors_out({}, None, 1.0, groups=True))
+    errors["data"] = "machine_error[]"
+    log = _keys(log_out({"scope": "system", "unit": "u", "lines": [{"at": 1}]}))
+    log["lines"] = "machine_log_line[]"
+    return {
+        "machine": view,
+        # scope: system | operator (the llama user's units) | agent
+        "machine_scope": scope,
+        # a watched unit; since: active since, or inactive since when it is not up
+        "machine_unit": _keys(watched_out({"unit": "u"})),
+        "machine_failed_unit": _keys(failed_out({"unit": "u"})),
+        "machine_filesystem": fs,
+        "machine_disk": disk,
+        "machine_error_top": _keys(_machine()["errors"]["top"][0]),
+        # GET /api/v1/machine/errors -> the same counts with `data` instead of `top`
+        "machine_errors": errors,
+        "machine_error": _keys(group_out({})),
+        # GET /api/v1/machine/logs?scope=&unit= (a watched or failed unit; else 404)
+        "machine_log": log,
+        "machine_log_line": _keys(log_out({"lines": [{"at": 1}]})["lines"][0]),
     }
 
 

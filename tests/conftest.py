@@ -45,6 +45,8 @@ BASE_ENV = {
     "DELVE_NEWS_DIR": "/nonexistent/delve-news",
     "DELVE_NEWS_BATCH_DIR": "/nonexistent/delve-news-batches",
     "DELVE_NEWS_POLL_S": "0",
+    # no polling of the (missing) helper for the machine's state; test_machine drives it
+    "DELVE_MACHINE_POLL_S": "0",
 }
 
 

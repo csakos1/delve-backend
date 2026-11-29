@@ -48,8 +48,15 @@ HELPER_VERBS = (
     "agent.cron.pause",
     "agent.cron.resume",
     "agent.cron.run",
+    "llama.models",
+    "llama.select",
+    "units.status",
+    "journal.errors",
+    "journal.tail",
+    "disk.status",
 )
-ARG_VERBS = ("agent.cron.pause", "agent.cron.resume", "agent.cron.run")
+ARG_VERBS = ("agent.cron.pause", "agent.cron.resume", "agent.cron.run", "llama.select",
+             "journal.tail")  # fmt: skip
 
 
 def _db_url() -> str:
@@ -246,7 +253,11 @@ def build_parser() -> argparse.ArgumentParser:
     split.add_argument("story", help="the story's id, or a piece of its title")
     helper = sub.add_parser("helper", help="ask the privileged helper (as the backend would)")
     helper.add_argument("verb", choices=HELPER_VERBS)
-    helper.add_argument("arg", nargs="?", help="the job id, for agent.cron.pause|resume|run")
+    helper.add_argument(
+        "arg",
+        nargs="?",
+        help="a job id (agent.cron.*), a preset (llama.select), scope:unit (journal.tail)",
+    )
     return parser
 
 
@@ -287,7 +298,7 @@ async def _helper(verb: str, arg: str | None = None) -> int:
 
     path = Path(os.environ.get("DELVE_HELPER_SOCKET", "/run/delve-helper.sock"))
     timeout = CONTROL_TIMEOUT_S if verb in ("llama.start", "llama.stop") else STATUS_TIMEOUT_S
-    if verb == "agent.incidents":
+    if verb in ("agent.incidents", "units.status", "journal.errors", "journal.tail"):
         timeout = INCIDENTS_TIMEOUT_S
     elif verb.startswith("agent.cron."):
         timeout = CRON_TIMEOUT_S
@@ -309,7 +320,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _serve()
     if args.command == "helper":
         if (args.arg is not None) != (args.verb in ARG_VERBS):
-            need = "needs a job id" if args.verb in ARG_VERBS else "takes no argument"
+            need = "needs its argument" if args.verb in ARG_VERBS else "takes no argument"
             print(f"helper: {args.verb} {need}", file=sys.stderr)
             return 2
         return asyncio.run(_helper(args.verb, args.arg))

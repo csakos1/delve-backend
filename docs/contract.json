@@ -1,5 +1,5 @@
 {
-  "api_revision": 25,
+  "api_revision": 26,
   "rest": [
     {
       "method": "GET",
@@ -151,6 +151,28 @@
       "method": "PATCH",
       "path": "/api/v1/jobs/settings",
       "query": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/machine",
+      "query": [
+        "fresh"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/machine/errors",
+      "query": [
+        "fresh"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/machine/logs",
+      "query": [
+        "scope",
+        "unit"
+      ]
     },
     {
       "method": "GET",
@@ -596,6 +618,15 @@
       "incidents": "brief_incident[]",
       "late_by_s": true,
       "llama_state": true,
+      "machine": {
+        "disks": "brief_disk[]",
+        "error_sources": "string[]",
+        "errors_24h": true,
+        "root_used_pct": true,
+        "state": true,
+        "units_down": "string[]",
+        "units_failed": "string[]"
+      },
       "missing": "string[]",
       "open_incidents": true,
       "updates_checked_at": true,
@@ -615,6 +646,13 @@
       "id": true,
       "job": true,
       "last_seen": true,
+      "state": true
+    },
+    "brief_disk": {
+      "model": true,
+      "mounted": true,
+      "name": true,
+      "reasons": "string[]",
       "state": true
     },
     "stats": {
@@ -896,6 +934,148 @@
       "notify_after_s": true,
       "show_after_s": true
     },
+    "machine": {
+      "checked_at": true,
+      "disks": {
+        "checked_at": true,
+        "disks": "machine_disk[]",
+        "error": true,
+        "filesystems": "machine_filesystem[]",
+        "smart_at": true,
+        "state": true,
+        "unused_attention": true
+      },
+      "errors": {
+        "checked_at": true,
+        "entries": true,
+        "error": true,
+        "hours": true,
+        "sources": true,
+        "top": "machine_error_top[]",
+        "truncated": true
+      },
+      "state": true,
+      "units": {
+        "checked_at": true,
+        "down": true,
+        "error": true,
+        "failed": true,
+        "scopes": "machine_scope[]",
+        "state": true
+      }
+    },
+    "machine_scope": {
+      "error": true,
+      "failed": "machine_failed_unit[]",
+      "scope": true,
+      "state": true,
+      "watched": "machine_unit[]"
+    },
+    "machine_unit": {
+      "active": true,
+      "load": true,
+      "restarts": true,
+      "result": true,
+      "since": true,
+      "state": true,
+      "sub": true,
+      "unit": true
+    },
+    "machine_failed_unit": {
+      "description": true,
+      "sub": true,
+      "unit": true
+    },
+    "machine_filesystem": {
+      "avail_bytes": true,
+      "btrfs": {
+        "data": {
+          "total_bytes": true,
+          "used_bytes": true
+        },
+        "errors": true,
+        "metadata": {
+          "total_bytes": true,
+          "used_bytes": true
+        },
+        "unallocated_bytes": true
+      },
+      "fstype": true,
+      "mount": true,
+      "mounts": "string[]",
+      "reasons": "string[]",
+      "size_bytes": true,
+      "source": true,
+      "state": true,
+      "used_bytes": true,
+      "used_pct": true
+    },
+    "machine_disk": {
+      "model": true,
+      "mounted": true,
+      "name": true,
+      "reasons": "string[]",
+      "rotational": true,
+      "size_bytes": true,
+      "smart": {
+        "checked_at": true,
+        "crc_errors": true,
+        "critical_warning": true,
+        "error": true,
+        "error_log_entries": true,
+        "firmware": true,
+        "media_errors": true,
+        "offline_uncorrectable": true,
+        "passed": true,
+        "pending": true,
+        "percent_used": true,
+        "power_cycles": true,
+        "power_on_hours": true,
+        "reallocated": true,
+        "reported_uncorrectable": true,
+        "rotation_rpm": true,
+        "spare_pct": true,
+        "spare_threshold_pct": true,
+        "standby": true,
+        "temp_c": true,
+        "unsafe_shutdowns": true
+      },
+      "state": true,
+      "temp_c": true,
+      "transport": true
+    },
+    "machine_error_top": {
+      "count": true,
+      "scope": true,
+      "source": true
+    },
+    "machine_errors": {
+      "checked_at": true,
+      "data": "machine_error[]",
+      "entries": true,
+      "error": true,
+      "hours": true,
+      "sources": true,
+      "truncated": true
+    },
+    "machine_error": {
+      "count": true,
+      "last_at": true,
+      "last_message": true,
+      "priority": true,
+      "scope": true,
+      "source": true
+    },
+    "machine_log": {
+      "lines": "machine_log_line[]",
+      "scope": true,
+      "unit": true
+    },
+    "machine_log_line": {
+      "at": true,
+      "message": true,
+      "priority": true
+    },
     "stats_gpu": {
       "index": true,
       "name": true,
@@ -1058,6 +1238,10 @@
       ],
       "jobs.updated": [
         "running",
+        "updated_at"
+      ],
+      "machine.updated": [
+        "state",
         "updated_at"
       ],
       "message.created": [

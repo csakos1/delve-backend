@@ -131,6 +131,11 @@ class Settings(BaseSettings):
     push_log_retention_days: Annotated[int, Field(ge=1, le=3650)] = Field(
         default=90, validation_alias=_env("DELVE_PUSH_LOG_RETENTION_DAYS")
     )
+    # C1: the machine's state - how often the units are read through the helper (the
+    # disks and the journal's errors five times as rarely); 0 reads only when an app asks
+    machine_poll_s: Annotated[float, Field(ge=0, le=3600)] = Field(
+        default=60.0, validation_alias=_env("DELVE_MACHINE_POLL_S")
+    )
     # W2: watchers - agent.cron.list reconciliation, the judge's llama call, retention
     watch_reconcile_s: Annotated[float, Field(ge=0, le=86_400)] = Field(
         default=300.0, validation_alias=_env("DELVE_WATCH_RECONCILE_S")

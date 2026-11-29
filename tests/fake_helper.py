@@ -21,6 +21,8 @@ from typing import Any
 from .fake_hermes import load_json
 from .fake_llama import FakeLlama
 
+MACHINE_VERBS = ("units.status", "disk.status", "journal.errors", "journal.tail")
+
 
 class FakeHelper:
     def __init__(self, llama: FakeLlama | None = None) -> None:
@@ -42,6 +44,12 @@ class FakeHelper:
         self.crash: set[str] = {"test-crash"}
         self.restarts = 0
         self.models_verb = True  # False: an older helper without llama.models
+        # C1: the machine's state; tests change the three answers in place
+        self.machine_verbs = True  # False: an older helper without them
+        self.units: dict[str, Any] = copy.deepcopy(self.responses["units.status/ok"])
+        self.disks: dict[str, Any] = copy.deepcopy(self.responses["disk.status/ok"])
+        self.errors: dict[str, Any] = copy.deepcopy(self.responses["journal.errors/ok"])
+        self.tail_units: set[str] = {"system:delve-backend.service"}
         self._server: socketserver.ThreadingUnixStreamServer | None = None
 
     def answer(self, verb: str, arg: str | None = None) -> dict[str, Any]:
@@ -94,6 +102,20 @@ class FakeHelper:
             data = self.responses["host.status/ok"]
         elif verb == "agent.incidents":
             data = self.responses[f"agent.incidents/{self.incidents}"]
+        elif verb in MACHINE_VERBS and not self.machine_verbs:
+            return {"ok": False, "error": "unknown_verb", "message": "unknown verb"}
+        elif verb == "units.status":
+            data = copy.deepcopy(self.units)
+        elif verb == "disk.status":
+            data = copy.deepcopy(self.disks)
+        elif verb == "journal.errors":
+            data = copy.deepcopy(self.errors)
+        elif verb == "journal.tail":
+            if arg not in self.tail_units:
+                return {"ok": False, "error": "unit_not_found",
+                        "message": "the unit is neither watched nor failed"}  # fmt: skip
+            scope, unit = str(arg).split(":", 1)
+            data = {**self.responses["journal.tail/ok"], "scope": scope, "unit": unit}
         elif verb == "agent.cron.list":
             data = {"jobs": [dict(j) for j in self.jobs]}
         elif verb in ("agent.cron.pause", "agent.cron.resume", "agent.cron.run"):

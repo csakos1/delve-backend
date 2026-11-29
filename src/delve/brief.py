@@ -3,7 +3,10 @@
 A deterministic summary without the model: the host's uptime and last boot, the agent's
 open cron incidents (both through the privileged helper), the latest package-update
 count (the agent's `arch-updates` cron script publishes an `updates` card), the latest
-scheduled water reading and the llama-server / Hermes state of the system view. It is
+scheduled water reading, the llama-server / Hermes state of the system view and the
+machine's own state (C1: units that are down or failed, the root file system, disks that
+need attention, how many errors the journal took in a day - names and counts, never
+journal text). It is
 written straight into `cards` (`type: brief`, `origin: backend`) and published as
 `card.new`; the push service sends it to the devices that turned the brief on.
 
@@ -14,7 +17,9 @@ is still written. `payload`:
     uptime_s, booted_at, open_incidents, incidents[≤5] {id, state, job, error, last_seen},
     updates_count, updates_checked_at, water {station, level_cm, lake_avg_cm,
     trend_cm_24h, lake_avg_trend_cm_24h, measured_at}, llama_state, hermes_state,
-    missing [host | incidents | updates | water | system]
+    machine {state, units_down[≤5], units_failed[≤5], root_used_pct,
+    disks[≤5] {name, model, state, mounted, reasons}, errors_24h, error_sources[≤3]} | null,
+    missing [host | incidents | updates | water | system | machine]
 """
 
 from __future__ import annotations
@@ -31,6 +36,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from delve.db.models import Card
 from delve.events import EventHub
+from delve.machine import MachineService, brief_machine
 from delve.serialize import card_out
 from delve.system import HelperClient, HelperFailed, HelperUnavailable, SystemService
 
@@ -59,6 +65,7 @@ BRIEF_KEYS = (
     "water",
     "llama_state",
     "hermes_state",
+    "machine",
     "missing",
     "late_by_s",
 )
@@ -99,9 +106,12 @@ def open_incidents(raw: list[Any]) -> list[dict[str, Any]]:
 
 
 def brief_severity(payload: dict[str, Any]) -> str:
+    machine = (payload.get("machine") or {}).get("state")
     if payload.get("llama_state") in ("failed", "down") or payload.get("hermes_state") == "down":
         return "alert"
-    if (payload.get("open_incidents") or 0) > 0 or payload.get("missing"):
+    if machine == "alert":
+        return "alert"
+    if (payload.get("open_incidents") or 0) > 0 or payload.get("missing") or machine == "warn":
         return "warn"
     return "info"
 
@@ -115,9 +125,13 @@ def brief_payload(
     water: Card | None,
     system: dict[str, Any] | None,
     late_by_s: int | None = None,
+    machine: dict[str, Any] | None = None,
+    expect_machine: bool = False,
 ) -> dict[str, Any]:
     """Pure: the brief's payload from what could be read (None = not available).
-    `late_by_s`: written after the backend missed the time (N74), else None."""
+    `late_by_s`: written after the backend missed the time (N74), else None.
+    `machine`: the machine view (`MachineService.view`); with `expect_machine` a view
+    that is not there, or whose units or disks the helper did not answer for, is missing."""
     missing: list[str] = []
     out: dict[str, Any] = {k: None for k in BRIEF_KEYS}
     out["date"] = now.astimezone(TZ).date().isoformat()
@@ -149,6 +163,10 @@ def brief_payload(
         out["hermes_state"] = (system.get("hermes") or {}).get("status")
     else:
         missing.append("system")
+    if machine is not None and not (machine["units"]["error"] or machine["disks"]["error"]):
+        out["machine"] = brief_machine(machine)
+    elif expect_machine or machine is not None:
+        missing.append("machine")
     out["missing"] = missing
     out["late_by_s"] = late_by_s
     return out
@@ -161,11 +179,13 @@ class BriefService:
         hub: EventHub,
         helper: HelperClient,
         system: SystemService | None,
+        machine: MachineService | None = None,
     ) -> None:
         self._sm = sessionmaker
         self._hub = hub
         self._helper = helper
         self._system = system
+        self._machine = machine
 
     async def _helper_data(self, verb: str, timeout_s: float) -> dict[str, Any] | None:
         try:
@@ -199,6 +219,12 @@ class BriefService:
                 system = await self._system.snapshot(fresh=True)
             except Exception:
                 log.exception("brief: system view failed")
+        machine: dict[str, Any] | None = None
+        if self._machine is not None:
+            try:
+                machine = await self._machine.snapshot(fresh=True)
+            except Exception:
+                log.exception("brief: machine view failed")
         return brief_payload(
             now=now,
             host=host,
@@ -207,6 +233,8 @@ class BriefService:
             water=await self._latest("water", now - SOURCE_MAX_AGE),
             system=system,
             late_by_s=late_by_s,
+            machine=machine,
+            expect_machine=self._machine is not None,
         )
 
     async def publish(

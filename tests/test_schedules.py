@@ -128,6 +128,7 @@ def test_brief_payload_from_every_source() -> None:
                                         "lake_avg_trend_cm_24h", "measured_at")},
         "llama_state": "running",
         "hermes_state": "degraded",
+        "machine": None,
         "missing": [],
             "late_by_s": None,
     }  # fmt: skip

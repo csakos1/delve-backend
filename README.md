@@ -45,6 +45,7 @@ fixtures) lives in [`delve-infra`](https://github.com/csakos1/delve-infra).
 | 21 | Pushes on the WebSocket for devices without an FCM token (the Linux desktop app, L3): the connection frame `push` with the same data | done |
 | 22 | News texts for more stories (N4b, API 24): every story of the last day scored 6 or more; a failed article tried from the story's merged items; a summary from the feed's excerpt when no article came (`summary_basis`, `text_publisher`) | done |
 | 23 | Running commands (T6, API 25): the shell hook's reports with the desktop agent's token, the list for the apps (`GET /api/v1/jobs`, `jobs.updated`), progress and the time left, the push `terminal` at a command's end (phones only), `notify.terminal`, the thresholds as settings; nothing of a command is stored | done |
+| 24 | The machine's state (C1, API 26): units, disks and the journal's errors through the helper's read-only verbs, a verdict each (`GET /api/v1/machine`, `machine.updated`), the errors grouped and the tail of a watched or failed unit's journal for the apps, the brief's `machine`; nothing stored, no journal text in a push or for the model | done |
 
 ## Development
 
@@ -171,6 +172,9 @@ the desktop agent's instead.
 | `GET` | `/api/v1/jobs` | `{data: [job], updated_at}`: the commands running in the operator's terminals for at least `show_after_s` seconds, the oldest first |
 | `GET` | `/api/v1/jobs/settings` | `jobs_settings`: `{show_after_s, notify_after_s, command_in_push}` |
 | `PATCH` | `/api/v1/jobs/settings` | any of them (seconds: 10-600) → `jobs_settings`; 422 `invalid_value` |
+| `GET` | `/api/v1/machine` | `machine`: units, disks and the journal's error count, each with its `state` (`ok`, `warn`, `alert`, `unknown`); `?fresh=true` reads all three now; see "The machine's state" |
+| `GET` | `/api/v1/machine/errors` | `machine_errors`: the last 24 hours of the journal at priority err and worse, grouped by source (`data`: `machine_error[]`, the newest first); `?fresh=true` |
+| `GET` | `/api/v1/machine/logs?scope=&unit=` | `machine_log`: the last 50 journal lines of a watched or failed unit (`scope`: `system`, `operator`, `agent`); 404 `unit_not_found` for any other, 503 `helper_unavailable`, 502 `helper_failed` |
 | `GET` | `/api/v1/persona` | `persona`: the personal profile as it is now; see "Personal profile" |
 | `PUT` | `/api/v1/persona/profile` | `{sections: [{title, text, general?}]}` (at most 12, a text of at most 4000 characters) replaces the core → `persona`; 503 `persona_no_store`, `persona_not_writable` |
 | `PUT` | `/api/v1/persona/topics/{name}` | `{title, summary?, text, general?}` creates or replaces a topic file (`name`: lowercase letters, digits, `-`) → `persona`; 409 `too_many_topics` |
@@ -221,6 +225,7 @@ Server events: `conversation.created`, `conversation.updated`, `message.created`
 `health.status`, `card.new`, `system.updated`, `schedule.updated`, `schedule.deleted` (`{id}`),
 `watch.updated`, `watch.item`, `news.updated` (`{new, texts, updated_at}`),
 `inbox.updated` (`{open, updated_at}`), `jobs.updated` (`{running, updated_at}`, API 25),
+`machine.updated` (`{state, updated_at}`, API 26),
 `error`, plus `keepalive` every 20 s, and
 `push` (API 21, see "Push notifications") on the socket of a device without an FCM token. Close codes: 4400 protocol error, 4401 unauthorized,
 4408 hello timeout or slow consumer.
@@ -395,13 +400,17 @@ The **brief** is written without the model straight into `cards` (`type: brief`,
 `origin: backend`, `card.new`): `payload` = `{date, uptime_s, booted_at, open_incidents,
 incidents: [{id, state, job, error, last_seen}] (≤ 5), updates_count, updates_checked_at,
 water: {station, level_cm, lake_avg_cm, trend_cm_24h, lake_avg_trend_cm_24h, measured_at},
-llama_state, hermes_state, missing, late_by_s}`. Uptime, boot and the agent's cron incidents come
+llama_state, hermes_state, machine, missing, late_by_s}`. Uptime, boot and the agent's cron incidents come
 from the helper (`host.status`, `agent.incidents`; an incident is open until acknowledged,
 `resolved` included), the update count from the latest `updates` card of the agent's
 `arch-updates` script, the water reading from the latest scheduled `water` card (both at
 most 36 h old), the states from the system view. A source that cannot be read is `null`
-and named in `missing`. `severity`: `alert` (llama-server failed/down or Hermes down),
-`warn` (open incidents or something missing), else `info`.
+and named in `missing`. `machine` (API 26; null and named in `missing` when the helper did not answer for it) is
+the machine's state in names and counts - `{state, units_down, units_failed,
+root_used_pct, disks: [{name, model, state, mounted, reasons}], errors_24h,
+error_sources}` -, never journal text. `severity`: `alert` (llama-server failed/down, Hermes
+down, or the machine's state is `alert`),
+`warn` (open incidents, something missing, or the machine's state is `warn`), else `info`.
 
 A **missed brief** (the machine was off at 07:30) is not skipped like other late
 schedules: if it is still the same local day and at most 6 h late, it is written once the
@@ -653,6 +662,41 @@ memory (at most 50 commands); a command whose shell went away without a `done` l
 3 minutes after its last heartbeat, without a push; a heartbeat that arrives after the
 `done` is ignored. The log lines (`job running`, `job done`, `jobs dropped without an
 end`) carry counts and durations, never a command; `push_log` keeps the kind and the id.
+
+### The machine's state
+
+*(C1, API 26.)* What the machine says about itself, read through the privileged helper's
+read-only verbs (delve-infra D-63, D-64): `units.status` every `DELVE_MACHINE_POLL_S`
+(60 s), `disk.status` and `journal.errors` five times as rarely, `journal.tail` only when
+an app asks. With `0` nothing is polled: the parts are read on the first request and with
+`?fresh=true`. Nothing is stored.
+
+`GET /api/v1/machine` → `machine`: `{checked_at, state, units, disks, errors}`. Every
+`state` is `ok`, `warn`, `alert` or `unknown`, and the verdicts are made here:
+
+| Part | Verdict |
+|---|---|
+| a watched unit (`machine_unit`) | `alert` when it is not active, `unknown` when systemd does not know it |
+| a scope (`machine_scope`: `system`, `operator`, `agent`) | the worst of its watched units; a failed unit nobody watches is a `warn`; `unknown` with `error` when that user's manager did not answer |
+| a file system (`machine_filesystem`) | `warn` from 90 % used (`space_low`), `alert` from 97 % (`space_critical`); btrfs error counters above zero `alert` (`btrfs_errors`); btrfs metadata 90 % full with less than 1 GiB left to allocate `warn` (`metadata_low`) |
+| a disk (`machine_disk`) | `alert`: `dead` (an NVMe controller the kernel gave up on), `smart_failed`, `critical_warning`, `spare_low`, `worn_out`, `pending_sectors`, `uncorrectable`; `warn`: `reallocated`, `read_errors`, `wear_high` (90 %), `hot` (70 °C, a spinning disk 55 °C), `unreadable`; `unknown`: `no_smart` |
+| `units.state` | the worst of the scopes that answered |
+| `disks.state` | the worst of the file systems and of the disks **that hold a mounted file system**; the others are listed with their own state and counted in `unused_attention` |
+| `machine.state` | the worse of `units.state` and `disks.state` |
+
+`smart_status.passed` alone decides nothing: a disk passes with a thousand reallocated
+sectors. The journal's errors never change a verdict; `errors` carries the count, the
+number of sources and the three loudest (`top`), `GET /api/v1/machine/errors` the groups
+with their last message (cut to 200 characters by the helper, token-like runs masked).
+`GET /api/v1/machine/logs?scope=&unit=` is the tail of one unit's journal - of a watched
+or a failed unit only, the helper refuses any other.
+
+A part the helper did not answer for has `error` (`helper_unavailable`, `unknown_verb`
+for a helper older than these verbs, or its message) and the state `unknown`; the other
+parts still show. `machine.updated` (`{state, updated_at}`) says the picture changed -
+a verdict, a count, a file system's whole percent - and carries nothing else; the apps
+re-read. Journal text goes to the paired apps on these two routes and nowhere else: not
+into a push, not into the brief, not to the model.
 
 ### Personal profile
 

@@ -90,6 +90,9 @@ SERVER_EVENTS: Mapping[str, frozenset[str]] = {
     # T6 (API 25): the commands running in the operator's terminals changed (the app
     # re-reads GET /api/v1/jobs; nothing of a command is in the event)
     "jobs.updated": frozenset({"running", "updated_at"}),
+    # C1 (API 26): the machine's picture changed (units, disks, the journal's error count;
+    # the app re-reads GET /api/v1/machine; state: ok | warn | alert | unknown)
+    "machine.updated": frozenset({"state", "updated_at"}),
     "error": frozenset({"code", "message", "ref_id"}),
 }
 

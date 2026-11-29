@@ -18,6 +18,7 @@ from delve.api import attachments as attachments_api
 from delve.api import devices, rest, ws
 from delve.api import inbox as inbox_api
 from delve.api import jobs as jobs_api
+from delve.api import machine as machine_api
 from delve.api import mirror as mirror_api
 from delve.api import news as news_api
 from delve.api import persona as persona_api
@@ -35,6 +36,7 @@ from delve.hermes.client import HermesClient, ThinkingRoute
 from delve.inbox import InboxService
 from delve.jobs import JobsService
 from delve.llama import LlamaClient
+from delve.machine import MachineService
 from delve.mirror import MirrorService
 from delve.news import NewsService
 from delve.persona import PersonaStore
@@ -144,11 +146,19 @@ def create_app(
         )
         manager.active_model = system.active_model
         app.state.system = system
+        machine = MachineService(
+            hub,
+            helper,
+            units_s=settings.machine_poll_s,
+            disks_s=settings.machine_poll_s * 5,
+            errors_s=settings.machine_poll_s * 5,
+        )
+        app.state.machine = machine
         schedules = ScheduleService(
             sessionmaker,
             manager,
             hub,
-            BriefService(sessionmaker, hub, helper, system),
+            BriefService(sessionmaker, hub, helper, system, machine),
             tick_s=settings.schedule_tick_s,
             catchup_s=settings.schedule_catchup_s,
         )
@@ -194,6 +204,7 @@ def create_app(
             await watches.start()
             await news.start()
             await jobs.start()
+            await machine.start()
         log.info(
             "startup",
             extra={"version": __version__, "bind": settings.bind, "push": push.fcm is not None},
@@ -202,6 +213,7 @@ def create_app(
             yield
         finally:
             app.state.mirror.close()  # first: a waiting poll of the agent ends here
+            await machine.close()
             await jobs.close()
             await news.close()
             await watches.close()
@@ -242,6 +254,7 @@ def create_app(
     app.include_router(news_api.router)
     app.include_router(inbox_api.router)
     app.include_router(jobs_api.router)
+    app.include_router(machine_api.router)
     app.include_router(ws.router)
 
     @app.get("/api/v1/health")

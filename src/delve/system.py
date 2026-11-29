@@ -51,7 +51,7 @@ THINKING_MODES = ("toggle", "always", "none")
 SLOTS_KEY = "llama_slots"  # the slot count from the last /props, for a stopped llama (N51)
 STATUS_TIMEOUT_S = 15.0  # helper's own systemctl show limit is 10 s
 CONTROL_TIMEOUT_S = 45.0  # stop/start (25 s) + the status read after it (10 s)
-MAX_RESPONSE = 64 * 1024
+MAX_RESPONSE = 512 * 1024  # journal.tail: 50 lines of 500 characters, escaped
 
 LLAMA_STATES = ("running", "loading", "starting", "stopping", "stopped", "failed", "down",
                 "unknown")  # fmt: skip
