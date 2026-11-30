@@ -16,9 +16,11 @@ from pathlib import Path
 from typing import Any
 
 from delve import API_REVISION, protocol
+from delve.alerts import alert_out, firing_entry
 from delve.attachments import attachment_out
 from delve.brief import brief_payload
 from delve.db.models import (
+    Alert,
     Approval,
     Attachment,
     Card,
@@ -129,6 +131,7 @@ def shapes() -> dict[str, Any]:
         updates=card, water=card,
         system={"llama": {"status": "running"}, "hermes": {"status": "ok"}},
         machine=_machine(),
+        alerts={"firing": 1, "items": [{"rule": "r", "severity": "warn", "title": "t"}]},
     )  # fmt: skip
     watch = Watch(slug="s", name="n", source="page", url="https://x.example/", filters={},
                   stop_after_hit=False, schedule="every 4h", def_hash="0", defined_at=_T,
@@ -152,6 +155,7 @@ def shapes() -> dict[str, Any]:
     for k in ("units_down", "units_failed", "error_sources"):
         brief_keys["machine"][k] = "string[]"
     brief_keys["machine"]["disks"] = "brief_disk[]"
+    brief_keys["alerts"]["items"] = "brief_alert[]"
     return {
         "conversation": _keys(conversation_out(conv)),
         "message": {**_keys(message_out(msg)), "attachments": "attachment[]"},
@@ -183,6 +187,9 @@ def shapes() -> dict[str, Any]:
         # C1 (API 26): `machine` of the brief is null when the helper could not be asked
         # ("machine" is in `missing` then); reasons: as machine_disk
         "brief_disk": {**_keys(brief["machine"]["disks"][0]), "reasons": "string[]"},
+        # C3 (API 28): `alerts` of the brief - the alerts firing when it was written (null
+        # without the alert service); severity: warn | alert
+        "brief_alert": _keys(brief["alerts"]["items"][0]),
         # B5: GET /api/v1/stats (points: one per bucket, v null without data)
         "stats": _stats_keys(),
         "stats_series": _keys({k: v for k, v in _stats()["generation"].items() if k != "points"})
@@ -282,6 +289,7 @@ def shapes() -> dict[str, Any]:
         "jobs_settings": _keys(jobs_settings_out(None)),
         **_machine_shapes(),
         **_timeline_shapes(),
+        **_alert_shapes(),
         "stats_gpu": {
             **_keys({"index": 0, "name": "n"}),
             "power": "stats_series",
@@ -352,14 +360,16 @@ def _timeline_shapes() -> dict[str, Any]:
     """C2 (API 27). GET /api/v1/timeline?limit=&before=&category= -> timeline: the rows
     newest first by `at`; `before`: the id of the last row shown; `more`: older rows
     follow. GET /api/v1/timeline/{id} -> timeline_event with the whole `detail`.
-    category: system | llama | runs | packages | incidents; severity: info | warn | alert;
+    category: system | llama | runs | packages | incidents | alerts (API 28); severity:
+    info | warn | alert;
     title and subtitle are English text written by the backend (subtitle may be null).
     `detail` is the object of the row's kind: boot -> timeline_boot; backend_start ->
     timeline_backend_start; unit_down | unit_up | unit_failed -> timeline_unit; llama_stop
     | llama_start | llama_switch | llama_switch_failed -> timeline_llama; run_failed ->
     timeline_run; schedule_missed -> timeline_schedule; packages -> timeline_packages
     (`packages` only in the single row); incident_opened | incident_closed ->
-    timeline_incident. A kind an app does not know is shown by its title."""
+    timeline_incident; alert_firing | alert_resolved (API 28) -> timeline_alert. A kind an
+    app does not know is shown by its title."""
 
     def detail(entry: Entry | None) -> Any:
         return _keys(entry.detail if entry is not None else {})
@@ -394,6 +404,37 @@ def _timeline_shapes() -> dict[str, Any]:
         "timeline_package": _keys({"action": "a", "name": "n", "old": None, "new": None}),
         # state: detected | alerted | resolved | closed
         "timeline_incident": detail(incident_entry(_T, {"id": "i"}, "detected")),
+    }
+
+
+def _alert_shapes() -> dict[str, Any]:
+    """C3 (API 28). GET /api/v1/alerts -> alerts: the firing ones (alerts before warnings,
+    the newest first), acknowledged ones included; firing, unacked: counts; severity: the
+    worst firing one (ok | warn | alert). GET /api/v1/alerts/{id} and POST
+    /api/v1/alerts/{id}/ack -> alert. rule: disk_space | fs_health | disk_health |
+    unit_down | unit_failed | llama_down | hermes_down | gpu_hot | incident_open |
+    runs_failing | push_failing; severity: warn | alert; state: firing | resolved; target:
+    machine | system | timeline | settings (where an app opens it); title and subtitle are
+    English text written by the backend, kept current while it fires; detail: the rule's
+    own fields (the README lists them). An unknown rule or target is shown by its title."""
+    row = Alert(
+        id=1, rule="disk_space", key="/", severity="warn", state="firing", target="machine",
+        title="t", subtitle=None, detail={}, started_at=_T,
+    )  # fmt: skip
+    alert = _keys(alert_out(row))
+    alert["detail"] = "object"
+    return {
+        "alerts": {
+            "data": "alert[]",
+            "firing": True,
+            "unacked": True,
+            "severity": True,
+            "updated_at": True,
+        },
+        "alert": alert,
+        # the `detail` of alert_firing | alert_resolved timeline rows; resolved_at and
+        # duration_s: null while it fires
+        "timeline_alert": _keys(firing_entry(row, _T).detail),
     }
 
 

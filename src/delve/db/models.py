@@ -699,3 +699,44 @@ class TimelineEvent(Base):
         Index(None, "at", "id"),
         Index(None, "category", "at"),
     )
+
+
+class Alert(Base):
+    """Something wrong on the machine that a rule found (C3, `delve.alerts`): firing from
+    `started_at` until `resolved_at`. At most one firing row per `(rule, key)`; a key
+    that fires again later is a new row. `title` and `subtitle` are written by the
+    backend and kept current while it fires; `detail` is the rule's own object."""
+
+    __tablename__ = "alerts"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    rule: Mapped[str] = mapped_column(Text, nullable=False)
+    key: Mapped[str] = mapped_column(Text, nullable=False)
+    severity: Mapped[str] = mapped_column(Text, nullable=False)
+    state: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'firing'"))
+    target: Mapped[str] = mapped_column(Text, nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    subtitle: Mapped[str | None] = mapped_column(Text)
+    detail: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    started_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    updated_at: Mapped[datetime] = _now()
+    resolved_at: Mapped[datetime | None] = mapped_column(TZ)
+    # handed to the push service (null: found while nothing is pushed - the first start)
+    notified_at: Mapped[datetime | None] = mapped_column(TZ)
+    acked_at: Mapped[datetime | None] = mapped_column(TZ)
+    acked_by: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (
+        CheckConstraint("severity IN ('warn','alert')", name="severity"),
+        CheckConstraint("state IN ('firing','resolved')", name="state"),
+        Index(
+            "uq_alerts_rule_key_firing",
+            "rule",
+            "key",
+            unique=True,
+            postgresql_where=text("state = 'firing'"),
+        ),
+        Index(None, "state", "started_at"),
+    )

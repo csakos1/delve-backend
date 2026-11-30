@@ -14,10 +14,14 @@ One row per thing that happened, written when it is noticed:
     packages             one pacman transaction (the helper's `pacman.log`, D-65)
     incident_opened, incident_closed
                          the agent's cron incidents (the helper's `agent.incidents`)
+    alert_firing, alert_resolved
+                         an alert fired (again, when it got worse) or is over (C3,
+                         `delve.alerts`; written there)
 
-Every row has a category (`system`, `llama`, `runs`, `packages`, `incidents`), a severity
-(`info`, `warn`, `alert`), a title and a subtitle written here in English - an app shows
-them as they are, so a new kind needs no new app - and `detail`, the kind's own fields.
+Every row has a category (`system`, `llama`, `runs`, `packages`, `incidents`, `alerts`),
+a severity (`info`, `warn`, `alert`), a title and a subtitle written here in English - an
+app shows them as they are, so a new kind needs no new app - and `detail`, the kind's own
+fields.
 `(kind, ref)` is unique: a boot is its `boot_id`, a transaction its start, so reading the
 same thing twice writes it once.
 
@@ -52,7 +56,7 @@ from delve.system import HelperClient, HelperFailed, HelperUnavailable
 
 log = logging.getLogger("delve.timeline")
 
-CATEGORIES = ("system", "llama", "runs", "packages", "incidents")
+CATEGORIES = ("system", "llama", "runs", "packages", "incidents", "alerts")
 SEVERITIES = ("info", "warn", "alert")
 KINDS = {
     "boot": "system",
@@ -69,6 +73,8 @@ KINDS = {
     "packages": "packages",
     "incident_opened": "incidents",
     "incident_closed": "incidents",
+    "alert_firing": "alerts",
+    "alert_resolved": "alerts",
 }
 SCOPE_NAMES = {"system": "System", "operator": "Desktop user", "agent": "Agent"}
 PACKAGE_ACTIONS = ("upgraded", "installed", "removed", "reinstalled", "downgraded")
@@ -346,6 +352,7 @@ class TimelineService:
         self._state: dict[str, Any] | None = None  # system_state['timeline']
         self._cleaned_at: datetime | None = None
         self._no_verb: set[str] = set()  # verbs an older helper refused, logged once
+        self._incidents_read = False
         self.passes = 0  # completed polls (tests)
 
     # --- writing ----------------------------------------------------------------------
@@ -577,12 +584,24 @@ class TimelineService:
             for ident, old in before.items():
                 if ident not in current and (old or {}).get("state") in OPEN_INCIDENT:
                     entries.append(incident_entry(now, {"id": ident, **(old or {})}, "closed"))
-        after = {k: {"state": i.get("state"), "job": i.get("job")} for k, i in current.items()}
+        after = {
+            k: {"state": i.get("state"), "job": i.get("job"), "error": _clip(i.get("error"), 200)}
+            for k, i in current.items()
+        }
         added = await self.write(entries)
         if after != before:
             state["incidents"] = after
             await self._save_state()
+        self._incidents_read = True
         return added
+
+    def incident_states(self) -> dict[str, dict[str, Any]] | None:
+        """The agent's cron incidents as the last look found them (`{id: {state, job,
+        error}}`); None before the first look of this process (C3's incident_open)."""
+        if not self._incidents_read or self._state is None:
+            return None
+        rows = self._state.get("incidents")
+        return {k: dict(v) for k, v in rows.items()} if isinstance(rows, dict) else None
 
     async def cleanup(self) -> None:
         now = self._clock()

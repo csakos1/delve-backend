@@ -1,6 +1,21 @@
 {
-  "api_revision": 27,
+  "api_revision": 28,
   "rest": [
+    {
+      "method": "GET",
+      "path": "/api/v1/alerts",
+      "query": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/alerts/{alert_id}",
+      "query": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/alerts/{alert_id}/ack",
+      "query": []
+    },
     {
       "method": "GET",
       "path": "/api/v1/approvals",
@@ -626,6 +641,10 @@
       "usage": true
     },
     "brief_payload": {
+      "alerts": {
+        "firing": true,
+        "items": "brief_alert[]"
+      },
       "booted_at": true,
       "date": true,
       "hermes_state": true,
@@ -668,6 +687,11 @@
       "name": true,
       "reasons": "string[]",
       "state": true
+    },
+    "brief_alert": {
+      "rule": true,
+      "severity": true,
+      "title": true
     },
     "stats": {
       "approval_latency": "stats_series",
@@ -1172,6 +1196,37 @@
       "state": true,
       "type": true
     },
+    "alerts": {
+      "data": "alert[]",
+      "firing": true,
+      "unacked": true,
+      "severity": true,
+      "updated_at": true
+    },
+    "alert": {
+      "acked_at": true,
+      "acked_by": true,
+      "detail": "object",
+      "id": true,
+      "key": true,
+      "resolved_at": true,
+      "rule": true,
+      "severity": true,
+      "started_at": true,
+      "state": true,
+      "subtitle": true,
+      "target": true,
+      "title": true
+    },
+    "timeline_alert": {
+      "alert_id": true,
+      "duration_s": true,
+      "key": true,
+      "resolved_at": true,
+      "rule": true,
+      "started_at": true,
+      "target": true
+    },
     "stats_gpu": {
       "index": true,
       "name": true,
@@ -1237,6 +1292,12 @@
       }
     },
     "server_events": {
+      "alerts.updated": [
+        "firing",
+        "severity",
+        "unacked",
+        "updated_at"
+      ],
       "approval.request": [
         "action_class",
         "choice",

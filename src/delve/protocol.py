@@ -96,6 +96,9 @@ SERVER_EVENTS: Mapping[str, frozenset[str]] = {
     # C2 (API 27): rows were added to the timeline (the app re-reads GET /api/v1/timeline;
     # latest_id: the newest of them)
     "timeline.updated": frozenset({"latest_id", "updated_at"}),
+    # C3 (API 28): the firing alerts changed (the app re-reads GET /api/v1/alerts;
+    # severity: the worst firing one - ok | warn | alert)
+    "alerts.updated": frozenset({"firing", "unacked", "severity", "updated_at"}),
     "error": frozenset({"code", "message", "ref_id"}),
 }
 

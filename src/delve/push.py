@@ -21,8 +21,9 @@ Kinds (every value is a string, as FCM requires):
   `severity, station, level_cm, lake_avg_cm, trend_cm_24h, lake_avg_trend_cm_24h,
   measured_at` (empty when unknown); or the morning brief (B4): `card_id, type` (`brief`),
   `severity, date, uptime_s, updates_count, open_incidents, llama_state, level_cm,
-  lake_avg_cm`. Not for cards older than an hour (history on first ingest). Water goes to
-  devices with `notify.water`, the brief to those with `notify.brief`.
+  lake_avg_cm`, `alerts_firing` (C3; empty without alerts). Not for cards older than an
+  hour (history on first ingest). Water goes to devices with `notify.water`, the brief to
+  those with `notify.brief`.
 * `news` (N1b) - a must-read story: `item, title, publisher, topic, why, url, score`,
   `sources` (API 20: the story's sources, itself included). At most
   `push_max` a day, never between 22:00 and the digest time (the NewsService decides);
@@ -33,6 +34,13 @@ Kinds (every value is a string, as FCM requires):
   (tmux; empty outside it), `terminal, tty, cwd, note` (the command's last progress note),
   `ended_at`. To devices with `notify.terminal`, **phones only**: never on a socket (the
   desktop app is where the command ran).
+* `alert` (C3, API 28) - an alert fired, or a warning became an alert (`delve.alerts`):
+  `id, rule, key, severity` (`warn`/`alert`), `change` (`fired`/`escalated`), `target`
+  (`machine`/`system`/`timeline`/`settings`: where the app opens), `title, subtitle,
+  started_at`. To devices with `notify.alerts` (on by default); `push_failing` not to the
+  device it is about.
+* `alert_resolved` - `id, status` (`resolved` or `acked`): the app removes the alert's
+  notification. Only for alerts that were pushed.
 
 Priority: every kind goes as HIGH. A NORMAL message waits while the phone dozes -
 screen off, lying still - until a maintenance window or until it wakes, so a 08:52 water
@@ -75,6 +83,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from delve.db.models import (
+    Alert,
     Approval,
     Card,
     Conversation,
@@ -100,6 +109,7 @@ NOTIFY_DEFAULTS: Mapping[str, bool] = {
     "system": True,
     "news": False,
     "terminal": True,
+    "alerts": True,
 }
 ANSWERABLE = frozenset({"pending", "expired_in_hermes"})
 COMMAND_CHARS = 80  # N5: the notification shows the start of the command
@@ -113,6 +123,7 @@ CARD_TTL_S = 12 * 3600
 WATCH_TTL_S = 24 * 3600
 NEWS_TTL_S = 12 * 3600
 SYSTEM_TTL_S = 6 * 3600
+ALERT_TTL_S = 24 * 3600
 TERMINAL_TTL_S = 2 * 3600
 TERMINAL_COMMAND_CHARS = 120
 WATCH_TITLE_CHARS = 120
@@ -412,7 +423,8 @@ def _fcm_error_code(r: httpx.Response) -> str:
 
 @dataclass(frozen=True, slots=True)
 class _Job:
-    kind: str  # "approval" | "run" | "card" | "watch" | "system" | "news" | "terminal"
+    # "approval" | "run" | "card" | "watch" | "system" | "news" | "terminal" | "alert"
+    kind: str
     ref: str
     delay_s: float = 0.0
 
@@ -486,6 +498,12 @@ class PushService:
         if self.fcm is not None:
             self._queue.put_nowait(_Job("terminal", json.dumps(dict(job))))
 
+    def alert(self, alert_id: int, change: str) -> None:
+        """An alert fired or got worse ("fired", "escalated"), is over ("resolved") or was
+        acknowledged ("acked"); called by the AlertService after its commit (C3)."""
+        if self.enabled:
+            self._queue.put_nowait(_Job("alert", f"{alert_id}:{change}"))
+
     async def start(self) -> None:
         if self.enabled and self._task is None:
             self._task = asyncio.create_task(self._worker(), name="push")
@@ -521,6 +539,8 @@ class PushService:
                     await self._news(job.ref)
                 elif job.kind == "terminal":
                     await self._terminal(job.ref)
+                elif job.kind == "alert":
+                    await self._alert(job.ref)
                 else:
                     await self._run_done(job.ref)
             except asyncio.CancelledError:
@@ -623,7 +643,10 @@ class PushService:
         else:
             raw = p.get("water")
             water: dict[str, Any] = raw if isinstance(raw, dict) else {}
+            alerts = p.get("alerts")
             data.update({k: _text(p.get(k)) for k in BRIEF_PUSH_FIELDS})
+            firing = alerts.get("firing") if isinstance(alerts, dict) else None
+            data["alerts_firing"] = _text(firing)
             data.update({k: _text(water.get(k)) for k in ("level_cm", "lake_avg_cm")})
         await self._send(
             card.type, "card", card_id, data, high=True, ttl_s=CARD_TTL_S,
@@ -719,6 +742,41 @@ class PushService:
             collapse_key=None, sockets=False,
         )  # fmt: skip
 
+    async def _alert(self, ref: str) -> None:
+        raw_id, _, change = ref.partition(":")
+        async with self._sm() as s:
+            a = await s.get(Alert, int(raw_id))
+            pushed = a is not None and await _was_pushed(s, "alert", raw_id)
+        if a is None:
+            return
+        about = (a.detail or {}).get("device_id") if a.rule == "push_failing" else None
+        if change in ("fired", "escalated"):
+            if a.state != "firing":
+                return
+            data = {
+                "kind": "alert",
+                "id": raw_id,
+                "rule": a.rule,
+                "key": clip(a.key, 120),
+                "severity": a.severity,
+                "change": change,
+                "target": a.target,
+                "title": clip(a.title, 160),
+                "subtitle": clip(a.subtitle, 240),
+                "started_at": _iso(a.started_at),
+            }
+            await self._send(
+                "alerts", "alert", raw_id, data, high=True, ttl_s=ALERT_TTL_S,
+                collapse_key=f"alert:{raw_id}", exclude=about,
+            )  # fmt: skip
+        elif pushed:
+            status = "acked" if change == "acked" else "resolved"
+            data = {"kind": "alert_resolved", "id": raw_id, "status": status}
+            await self._send(
+                "alerts", "alert_resolved", raw_id, data, high=True, ttl_s=ALERT_TTL_S,
+                collapse_key=f"alert:{raw_id}", exclude=about,
+            )  # fmt: skip
+
     async def _send(
         self,
         setting: str,
@@ -730,6 +788,7 @@ class PushService:
         ttl_s: int,
         collapse_key: str | None,
         sockets: bool = True,
+        exclude: str | None = None,
     ) -> None:
         async with self._sm() as s:
             rows = (
@@ -738,7 +797,9 @@ class PushService:
                 )
             ).all()
         targets = [
-            (dev_id, tok) for dev_id, tok, notify in rows if notify_settings(notify)[setting]
+            (dev_id, tok)
+            for dev_id, tok, notify in rows
+            if notify_settings(notify)[setting] and str(dev_id) != exclude
         ]
         for dev_id, tok in targets:
             if tok is None:

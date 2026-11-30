@@ -129,6 +129,7 @@ def test_brief_payload_from_every_source() -> None:
         "llama_state": "running",
         "hermes_state": "degraded",
         "machine": None,
+        "alerts": None,
         "missing": [],
             "late_by_s": None,
     }  # fmt: skip

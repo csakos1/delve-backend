@@ -39,6 +39,7 @@ EXPECTED_TABLES = {
     "news_batches",
     "inbox_done",  # I0
     "timeline_events",  # C2
+    "alerts",  # C3
 }
 
 

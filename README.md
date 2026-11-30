@@ -47,6 +47,7 @@ fixtures) lives in [`delve-infra`](https://github.com/csakos1/delve-infra).
 | 23 | Running commands (T6, API 25): the shell hook's reports with the desktop agent's token, the list for the apps (`GET /api/v1/jobs`, `jobs.updated`), progress and the time left, the push `terminal` at a command's end (phones only), `notify.terminal`, the thresholds as settings; nothing of a command is stored | done |
 | 24 | The machine's state (C1, API 26): units, disks and the journal's errors through the helper's read-only verbs, a verdict each (`GET /api/v1/machine`, `machine.updated`), the errors grouped and the tail of a watched or failed unit's journal for the apps, the brief's `machine`; nothing stored, no journal text in a push or for the model | done |
 | 25 | The timeline (C2, API 27): one row per thing that happened - a boot, a start of the backend, a watched unit down or back, a failed unit, what an app asked of llama-server, a failed run, a missed schedule, a pacman transaction, a cron incident (`GET /api/v1/timeline`, `timeline.updated`); kept 90 days, migration 0020 | done |
+| 26 | Alerts (C3, API 28): rules over the machine's state, the system view, the cron incidents, the runs and the push log, evaluated every minute with durations and hysteresis; a firing alert pushed once (`alert`, `notify.alerts`), again when it gets worse, removed when it is over or acknowledged (`alert_resolved`); on the timeline (`alerts`); the brief's severity from them (`GET /api/v1/alerts`, `POST /alerts/{id}/ack`, `alerts.updated`); migration 0021 | done |
 
 ## Development
 
@@ -133,7 +134,7 @@ the desktop agent's instead.
 |---|---|---|
 | `POST` | `/api/v1/devices/register` | `{code, name?, app_version?}` → 201 `{device_id, name, token}`; 400 `invalid_code`, 429 after 10 failures a minute |
 | `GET` | `/api/v1/devices/me` | `{id, name, created_at, last_seen_at, fcm, push, notify}`; `push`: the server can send pushes |
-| `PATCH` | `/api/v1/devices/me` | `{notify: {approvals?, run_done?, water?, brief?, watches?, system?, news?}}` (booleans; left-out keys keep their value) → the device |
+| `PATCH` | `/api/v1/devices/me` | `{notify: {approvals?, run_done?, water?, brief?, watches?, system?, news?, terminal?, alerts?}}` (booleans; left-out keys keep their value) → the device |
 | `PUT` | `/api/v1/devices/me/fcm` | `{token}` (`null` clears) → 204 |
 | `DELETE` | `/api/v1/devices/me` | unpair: revokes the calling token (and its FCM token) → 204 |
 | `GET` | `/api/v1/status` | `{server_version, api_revision, revision, hermes, hermes_version, thinking_route}` |
@@ -176,8 +177,11 @@ the desktop agent's instead.
 | `GET` | `/api/v1/machine` | `machine`: units, disks and the journal's error count, each with its `state` (`ok`, `warn`, `alert`, `unknown`); `?fresh=true` reads all three now; see "The machine's state" |
 | `GET` | `/api/v1/machine/errors` | `machine_errors`: the last 24 hours of the journal at priority err and worse, grouped by source (`data`: `machine_error[]`, the newest first); `?fresh=true` |
 | `GET` | `/api/v1/machine/logs?scope=&unit=` | `machine_log`: the last 50 journal lines of a watched or failed unit (`scope`: `system`, `operator`, `agent`); 404 `unit_not_found` for any other, 503 `helper_unavailable`, 502 `helper_failed` |
-| `GET` | `/api/v1/timeline?limit=&before=&category=` | `timeline`: what happened, newest first (`limit` 1-200, default 50; `before`: the id of the last row shown; `category`: `system`, `llama`, `runs`, `packages`, `incidents`); a transaction without its package names; 404 `event_not_found` for an unknown `before`; see "The timeline" |
+| `GET` | `/api/v1/timeline?limit=&before=&category=` | `timeline`: what happened, newest first (`limit` 1-200, default 50; `before`: the id of the last row shown; `category`: `system`, `llama`, `runs`, `packages`, `incidents`, `alerts`); a transaction without its package names; 404 `event_not_found` for an unknown `before`; see "The timeline" |
 | `GET` | `/api/v1/timeline/{id}` | `timeline_event` with the whole `detail`; 404 `event_not_found` |
+| `GET` | `/api/v1/alerts` | `alerts`: the alerts firing now (alerts before warnings, the newest first; acknowledged ones with `acked_at`), `firing`, `unacked`, `severity` (`ok`, `warn`, `alert`); see "Alerts" |
+| `GET` | `/api/v1/alerts/{id}` | `alert`, firing or resolved; 404 `alert_not_found` |
+| `POST` | `/api/v1/alerts/{id}/ack` | acknowledge a firing alert → `alert` (`acked_at`, `acked_by`: the device's name); a resolved or already acknowledged one comes back as it is; 404 `alert_not_found` |
 | `GET` | `/api/v1/persona` | `persona`: the personal profile as it is now; see "Personal profile" |
 | `PUT` | `/api/v1/persona/profile` | `{sections: [{title, text, general?}]}` (at most 12, a text of at most 4000 characters) replaces the core → `persona`; 503 `persona_no_store`, `persona_not_writable` |
 | `PUT` | `/api/v1/persona/topics/{name}` | `{title, summary?, text, general?}` creates or replaces a topic file (`name`: lowercase letters, digits, `-`) → `persona`; 409 `too_many_topics` |
@@ -412,9 +416,13 @@ most 36 h old), the states from the system view. A source that cannot be read is
 and named in `missing`. `machine` (API 26; null and named in `missing` when the helper did not answer for it) is
 the machine's state in names and counts - `{state, units_down, units_failed,
 root_used_pct, disks: [{name, model, state, mounted, reasons}], errors_24h,
-error_sources}` -, never journal text. `severity`: `alert` (llama-server failed/down, Hermes
-down, or the machine's state is `alert`),
-`warn` (open incidents, something missing, or the machine's state is `warn`), else `info`.
+error_sources}` -, never journal text. `alerts` (API 28; null when alerts are off) is
+`{firing, items[≤5] {rule, severity, title}}`, the alerts firing when it was written.
+`severity` with alerts: `alert` (llama-server failed/down, Hermes down, or a firing
+`alert`), `warn` (a firing warning, or something missing), else `info` - the machine's
+state and the open incidents speak through their alerts. Without alerts: `alert`
+(llama-server failed/down, Hermes down, or the machine's state is `alert`), `warn` (open
+incidents, something missing, or the machine's state is `warn`), else `info`.
 
 A **missed brief** (the machine was off at 07:30) is not skipped like other late
 schedules: if it is still the same local day and at most 6 h late, it is written once the
@@ -562,11 +570,13 @@ needs outbound HTTPS for this (delve-infra drop-in `delve-backend.service.d/fcm.
 | `approval` | `request_id, conversation_id, title, action_class, command` (≤ 80 chars), `status` (`pending`/`expired_in_hermes`), `hermes_deadline, expires_at` | when an approval can be answered, and again when its status changes; high priority, collapse key = `request_id`, TTL until `expires_at` |
 | `approval_resolved` | `request_id, status` | when a pushed approval stops being answerable (answered anywhere, expired, cancelled) |
 | `card` | `card_id, type` (`water`), `severity, station, level_cm, lake_avg_cm, trend_cm_24h, lake_avg_trend_cm_24h, measured_at` | a new water card from the scheduled script (`origin: script`, at most an hour old), to devices with `notify.water`; high priority, collapse key `water` |
-| `card` | `card_id, type` (`brief`), `severity, date, uptime_s, updates_count, open_incidents, llama_state, late_by_s, level_cm, lake_avg_cm` | a new morning brief (at most an hour old), to devices with `notify.brief`; high priority, collapse key `brief` |
+| `card` | `card_id, type` (`brief`), `severity, date, uptime_s, updates_count, open_incidents, llama_state, late_by_s, level_cm, lake_avg_cm, alerts_firing` (C3; empty without alerts) | a new morning brief (at most an hour old), to devices with `notify.brief`; high priority, collapse key `brief` |
 | `watch` | `change` (`hit`/`available`), `slug, name, item` (the `watch_item` id), `item_id, title` (≤ 120), `price, reason` (≤ 240), `url, reserved` (`true`/`false`) | a watcher's hit, and a reserved hit that became available, to devices with `notify.watches` (on by default); high priority, collapse key `watch:<slug>:<item_id>`, TTL 24 h |
 | `news` | `item` (the `news_item` id), `title` (≤ 120), `publisher, topic` (its name), `why` (≤ 240), `url, score`, `sources` (the number of its sources, itself included; API 20) | a must-read story (see "News"), to devices with `notify.news` (off by default; the app's Settings → Notifications → News); high priority, collapse key `news:<item>`, TTL 12 h |
 | `system` | `event` (`switch_failed`/`switch_down`), `to`, `back` (model names as shown; `back` empty when there was nothing to go back to), `at` | a model switch that did not work: the previous model is loaded again (`switch_failed`) or llama-server is not running (`switch_down`), to devices with `notify.system` (on by default); high priority, collapse key `llama-switch`, TTL 6 h |
 | `terminal` | `id, exit_code, duration_s`, `command` (≤ 120; empty when typed with a leading space or `command_in_push` is off), `session, window` (tmux; empty outside it), `terminal, tty, cwd`, `note` (the command's last progress note), `ended_at` | a command in one of the operator's terminals ended after at least `notify_after_s` seconds (see "Running commands"; API 25), to devices with `notify.terminal` (on by default) **that have an FCM token** - never on a socket; high priority, no collapse key, TTL 2 h |
+| `alert` | `id, rule, key, severity` (`warn`/`alert`), `change` (`fired`/`escalated`), `target` (`machine`/`system`/`timeline`/`settings`), `title` (≤ 160), `subtitle` (≤ 240), `started_at` | an alert fired, or a warning became an alert (see "Alerts"; API 28), to devices with `notify.alerts` (on by default) - `push_failing` not to the device it is about; high priority, collapse key `alert:<id>`, TTL 24 h |
+| `alert_resolved` | `id, status` (`resolved`/`acked`) | a pushed alert is over, or was acknowledged on some device: the app removes its notification |
 | `run_done` | `conversation_id, run_id, title, status` (`completed`/`failed`), `preview` (≤ 120 chars) | for runs of at least `PUSH_RUN_DONE_MIN_S` (20 s; scheduled runs always; a shorter one is logged as `run_done not pushed: short run`); the app shows nothing while it is in the foreground; high priority |
 
 Every kind goes with high priority: a normal-priority message waits while the phone
@@ -574,7 +584,7 @@ dozes and arrives only when it wakes (or the app is opened).
 
 `title` is Hermes' title, else the conversation's first message. A new approval waits 1 s
 before it is pushed (a follow-up run's approval is answered automatically within
-milliseconds). Each device chooses with `notify` (`approvals`, `run_done`, `water`, `brief`, `watches`, `system`, `news`, `terminal`); revoked devices get nothing.
+milliseconds). Each device chooses with `notify` (`approvals`, `run_done`, `water`, `brief`, `watches`, `system`, `news`, `terminal`, `alerts`); revoked devices get nothing.
 Whether the phone has a socket open does not matter: a phone locked a moment ago may
 still look connected here for up to a minute (its close never arrived), so the log line
 `push sent` only reports it (`socket`, live while a frame arrived within 60 s). An
@@ -718,6 +728,7 @@ into a push, not into the brief, not to the model.
 | `schedule_missed` | `runs` | a schedule's time passed while the machine was off; `at` is that time | `timeline_schedule` |
 | `packages` | `packages` | the helper's `pacman.log` (delve-infra D-65) has a transaction that started after the last one told; `at` is its end | `timeline_packages` |
 | `incident_opened`, `incident_closed` | `incidents` | one of the agent's cron incidents became `detected` or `alerted`, or stopped being so | `timeline_incident` |
+| `alert_firing`, `alert_resolved` | `alerts` | an alert fired, or got worse (one row per severity), and when it is over (`info`, "after 2 h 5 min"); not for `unit_down`, `unit_failed`, `incident_open`, whose cause has its own row (see "Alerts"; API 28) | `timeline_alert` |
 
 A row is `{id, at, kind, category, severity, title, subtitle, detail}`: `severity` is
 `info`, `warn` or `alert`, `title` and `subtitle` are English text written here, so an
@@ -746,6 +757,55 @@ and systemd's words for its state, a transaction the command line pacman logged 
 error line Hermes recorded for the job, as the morning brief does. Nothing of the
 timeline is pushed or handed to the model. `timeline.updated` (`{latest_id,
 updated_at}`) says that rows were added; the apps re-read.
+
+### Alerts
+
+*(C3, API 28, migration 0021.)* Something wrong on the machine, said once, until it is
+over. Every `DELVE_ALERTS_EVAL_S` (60 s; `0` turns alerts off) the rules look at what the
+backend already knows - nothing new is asked of the helper:
+
+| Rule | Key | Fires | Severity | Target |
+|---|---|---|---|---|
+| `disk_space` | the mount | a mounted file system from 90 % / 97 % (the machine's thresholds); over again only 2 points below | warn / alert | `machine` |
+| `fs_health` | `<mount>:<reason>` | btrfs error counters above zero / metadata nearly full with nothing left to allocate | alert / warn | `machine` |
+| `disk_health` | the disk's name | a disk holding a mounted file system judged `warn` / `alert` (a disk on the shelf never alerts) | warn / alert | `machine` |
+| `unit_down` | `<scope>:<unit>` | a watched unit not active for `DELVE_ALERT_DOWN_AFTER_S` (120 s) | alert | `machine` |
+| `unit_failed` | `<scope>:<unit>` | a unit nobody watches failed | warn | `machine` |
+| `llama_down` | `llama` | llama-server stopped, failed or not answering for 120 s - not when an app stopped it, a model switch is in progress, or a failed switch already said it is down | alert | `system` |
+| `hermes_down` | `hermes` | Hermes not answering for 120 s | alert | `system` |
+| `gpu_hot` | the GPU's index | from `DELVE_ALERT_GPU_WARN_C` (85 °C) for 5 min / `DELVE_ALERT_GPU_ALERT_C` (90 °C) for 2 min; over below 80 °C for 2 min | warn / alert | `system` |
+| `incident_open` | the incident's id | one of the agent's cron incidents is open (as the timeline last read them) | warn | `timeline` |
+| `runs_failing` | `runs` | the last `DELVE_ALERT_RUNS_FAILED` (3) runs that ended (completed or failed) all failed | warn | `timeline` |
+| `push_failing` | the device's id | every push to a device with an FCM token failed for `DELVE_ALERT_PUSH_FAILING_S` (30 min), at least 3 of them | warn | `settings` |
+
+llama-server's and Hermes' own units (`DELVE_LLAMA_UNIT`, `DELVE_HERMES_UNIT`) are left to
+`llama_down` and `hermes_down`, which know when a stop was meant. The availability rules
+(`unit_down`, `llama_down`, `hermes_down`) wait five minutes after the backend starts. A
+source that could not be read this time (the helper did not answer, a scope of the units
+timed out) changes nothing: what fires keeps firing. `unit_down`, `llama_down`,
+`hermes_down` resolve after a minute up, `gpu_hot` after two minutes cool, the rest at
+once.
+
+An alert is `{id, rule, key, severity, state (firing | resolved), target, title,
+subtitle, started_at, resolved_at, acked_at, acked_by, detail}` in `alerts`: at most one
+firing row per `(rule, key)`, a key that fires again later is a new row. `started_at` is
+when the rule first found it, `title` and `subtitle` English text written here and kept
+current while it fires ("/ is 93.9 % full"), `target` where an app opens it, `detail`
+the rule's own fields. When it fires it is pushed (`alert`), written to the timeline
+(`alert_firing`) and `alerts.updated` (`{firing, unacked, severity, updated_at}`) is
+published; a warning that becomes an alert is pushed again (and is no longer
+acknowledged); one that goes back to a warning is not. When it is over, the pushed
+notification is removed (`alert_resolved`) and the timeline says so (`alert_resolved`).
+Acknowledging one (`POST /api/v1/alerts/{id}/ack`) takes it off the list an app shows
+first and removes its notification on every device; it is not said again unless it gets
+worse. There are no quiet hours.
+
+On the very first start with alerts (no `system_state['alerts']`) what fires in the first
+ten minutes is what was already wrong: it is listed and on the timeline, not pushed. A
+restart keeps what fires. Resolved alerts are deleted after
+`DELVE_TIMELINE_RETENTION_DAYS` (90). The morning brief carries `alerts {firing, items[≤5]
+{rule, severity, title}}`, and its severity follows them (see "Schedules and the morning
+brief"). Nothing of an alert reaches the model.
 
 ### Personal profile
 

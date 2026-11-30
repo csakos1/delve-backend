@@ -14,6 +14,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from delve import API_REVISION, REVISION, __version__
+from delve.alerts import AlertService, Thresholds
+from delve.api import alerts as alerts_api
 from delve.api import attachments as attachments_api
 from delve.api import devices, rest, ws
 from delve.api import inbox as inbox_api
@@ -156,11 +158,12 @@ def create_app(
             errors_s=settings.machine_poll_s * 5,
         )
         app.state.machine = machine
+        brief = BriefService(sessionmaker, hub, helper, system, machine)
         schedules = ScheduleService(
             sessionmaker,
             manager,
             hub,
-            BriefService(sessionmaker, hub, helper, system, machine),
+            brief,
             tick_s=settings.schedule_tick_s,
             catchup_s=settings.schedule_catchup_s,
         )
@@ -205,6 +208,29 @@ def create_app(
             system.on_llama = timeline.llama
             schedules.on_missed = timeline.missed
             hub.add_listener(timeline.listener)
+        alerts = AlertService(
+            sessionmaker,
+            hub,
+            machine=machine,
+            system=system,
+            incidents=timeline if settings.timeline_poll_s > 0 else None,
+            eval_s=settings.alerts_eval_s,
+            thresholds=Thresholds(
+                gpu_warn_c=settings.alert_gpu_warn_c,
+                gpu_alert_c=settings.alert_gpu_alert_c,
+                down_after_s=settings.alert_down_after_s,
+                runs_failed=settings.alert_runs_failed,
+                push_failing_s=settings.alert_push_failing_s,
+                llama_unit=settings.llama_unit,
+                hermes_unit=settings.hermes_unit,
+            ),
+            retention_days=settings.timeline_retention_days,
+            notify=push.alert,
+            record=timeline.record,
+        )
+        app.state.alerts = alerts
+        if settings.alerts_eval_s > 0:
+            brief.alerts = alerts
 
         async def side_work() -> bool:
             """Between runs: a watcher's verdict first (it may be a hit), then News."""
@@ -223,6 +249,7 @@ def create_app(
             await jobs.start()
             await machine.start()
             await timeline.start()
+            await alerts.start()
         log.info(
             "startup",
             extra={"version": __version__, "bind": settings.bind, "push": push.fcm is not None},
@@ -231,6 +258,7 @@ def create_app(
             yield
         finally:
             app.state.mirror.close()  # first: a waiting poll of the agent ends here
+            await alerts.close()
             await timeline.close()
             await machine.close()
             await jobs.close()
@@ -275,6 +303,7 @@ def create_app(
     app.include_router(jobs_api.router)
     app.include_router(machine_api.router)
     app.include_router(timeline_api.router)
+    app.include_router(alerts_api.router)
     app.include_router(ws.router)
 
     @app.get("/api/v1/health")

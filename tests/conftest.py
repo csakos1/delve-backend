@@ -49,6 +49,8 @@ BASE_ENV = {
     "DELVE_MACHINE_POLL_S": "0",
     # the timeline collects nothing beside the other tests; test_timeline drives it
     "DELVE_TIMELINE_POLL_S": "0",
+    # no alert evaluation beside the other tests; test_alerts drives it
+    "DELVE_ALERTS_EVAL_S": "0",
 }
 
 
@@ -73,7 +75,7 @@ def pg_url() -> str:
 # --- database fixtures for the run manager / API tests --------------------------------
 
 TABLES = (
-    "timeline_events, inbox_done, news_items, news_sources, news_topics, news_batches, "
+    "alerts, timeline_events, inbox_done, news_items, news_sources, news_topics, news_batches, "
     "watch_items, watches, gpu_samples, push_log, devices, system_state, schedules, "
     "card_ingest_offsets, cards, approvals, tool_steps, run_events, runs, attachments, "
     "messages, conversations"

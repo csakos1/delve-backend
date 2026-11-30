@@ -29,7 +29,7 @@ async def timeline(
     _device: Device,
     limit: Annotated[int, Query(ge=1, le=PAGE_MAX)] = PAGE_DEFAULT,
     before: EventId | None = None,
-    category: Literal["system", "llama", "runs", "packages", "incidents"] | None = None,
+    category: Literal["system", "llama", "runs", "packages", "incidents", "alerts"] | None = None,
 ) -> dict[str, Any]:
     """What happened, newest first; `before` is the id of the last row already shown,
     `category` keeps one kind of rows. A package transaction comes without its package

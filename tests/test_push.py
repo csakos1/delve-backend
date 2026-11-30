@@ -127,6 +127,7 @@ def test_notify_settings_and_clip() -> None:
         "system": True,
         "news": False,
         "terminal": True,
+        "alerts": True,
     }
     got = notify_settings({"run_done": False, "water": "yes", "other": True})
     assert got == {
@@ -138,6 +139,7 @@ def test_notify_settings_and_clip() -> None:
         "system": True,
         "news": False,
         "terminal": True,
+        "alerts": True,
     }
     assert clip("  a \n b  ", 80) == "a b"
     assert clip("x" * 100, 80) == "x" * 79 + "…"
@@ -713,6 +715,7 @@ def test_devices_me_notify(client: TestClient, token: str) -> None:
         "system": True,
         "news": False,
         "terminal": True,
+        "alerts": True,
     }
 
     r = client.patch(
@@ -728,6 +731,7 @@ def test_devices_me_notify(client: TestClient, token: str) -> None:
         "system": True,
         "news": False,
         "terminal": True,
+        "alerts": True,
     }
     r = client.patch("/api/v1/devices/me", headers=_auth(token), json={"notify": {"water": True}})
     assert r.json()["notify"]["run_done"] is False and r.json()["notify"]["water"] is True

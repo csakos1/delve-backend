@@ -19,7 +19,13 @@ is still written. `payload`:
     trend_cm_24h, lake_avg_trend_cm_24h, measured_at}, llama_state, hermes_state,
     machine {state, units_down[≤5], units_failed[≤5], root_used_pct,
     disks[≤5] {name, model, state, mounted, reasons}, errors_24h, error_sources[≤3]} | null,
+    alerts {firing, items[≤5] {rule, severity, title}} | null   (C3: the alerts firing now;
+    null without the alert service)
     missing [host | incidents | updates | water | system | machine]
+
+The brief's severity: with alerts, the worst firing alert (and `alert` for a llama-server
+or Hermes that is down, `warn` for a source that could not be read) - the machine part and
+the open incidents speak through their alerts; without alerts, as before C3.
 """
 
 from __future__ import annotations
@@ -66,6 +72,7 @@ BRIEF_KEYS = (
     "llama_state",
     "hermes_state",
     "machine",
+    "alerts",
     "missing",
     "late_by_s",
 )
@@ -109,6 +116,12 @@ def brief_severity(payload: dict[str, Any]) -> str:
     machine = (payload.get("machine") or {}).get("state")
     if payload.get("llama_state") in ("failed", "down") or payload.get("hermes_state") == "down":
         return "alert"
+    alerts = payload.get("alerts")
+    if isinstance(alerts, dict):
+        severities = [i.get("severity") for i in alerts.get("items") or []]
+        if "alert" in severities:
+            return "alert"
+        return "warn" if severities or alerts.get("firing") or payload.get("missing") else "info"
     if machine == "alert":
         return "alert"
     if (payload.get("open_incidents") or 0) > 0 or payload.get("missing") or machine == "warn":
@@ -127,11 +140,13 @@ def brief_payload(
     late_by_s: int | None = None,
     machine: dict[str, Any] | None = None,
     expect_machine: bool = False,
+    alerts: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Pure: the brief's payload from what could be read (None = not available).
     `late_by_s`: written after the backend missed the time (N74), else None.
     `machine`: the machine view (`MachineService.view`); with `expect_machine` a view
-    that is not there, or whose units or disks the helper did not answer for, is missing."""
+    that is not there, or whose units or disks the helper did not answer for, is missing.
+    `alerts`: `AlertService.summary()`, None without alerts."""
     missing: list[str] = []
     out: dict[str, Any] = {k: None for k in BRIEF_KEYS}
     out["date"] = now.astimezone(TZ).date().isoformat()
@@ -167,6 +182,7 @@ def brief_payload(
         out["machine"] = brief_machine(machine)
     elif expect_machine or machine is not None:
         missing.append("machine")
+    out["alerts"] = alerts
     out["missing"] = missing
     out["late_by_s"] = late_by_s
     return out
@@ -186,6 +202,8 @@ class BriefService:
         self._helper = helper
         self._system = system
         self._machine = machine
+        # C3: the alert service (set by the app once it exists); None leaves `alerts` null
+        self.alerts: Any = None
 
     async def _helper_data(self, verb: str, timeout_s: float) -> dict[str, Any] | None:
         try:
@@ -225,6 +243,12 @@ class BriefService:
                 machine = await self._machine.snapshot(fresh=True)
             except Exception:
                 log.exception("brief: machine view failed")
+        alerts: dict[str, Any] | None = None
+        if self.alerts is not None:
+            try:
+                alerts = await self.alerts.summary()
+            except Exception:
+                log.exception("brief: alerts failed")
         return brief_payload(
             now=now,
             host=host,
@@ -235,6 +259,7 @@ class BriefService:
             late_by_s=late_by_s,
             machine=machine,
             expect_machine=self._machine is not None,
+            alerts=alerts,
         )
 
     async def publish(

@@ -151,6 +151,29 @@ class Settings(BaseSettings):
     llama_unit: str = Field(
         default="llama-server.service", validation_alias=_env("DELVE_LLAMA_UNIT")
     )
+    # C3: alerts - how often the rules are evaluated (0: never), and their thresholds
+    alerts_eval_s: Annotated[float, Field(ge=0, le=3600)] = Field(
+        default=60.0, validation_alias=_env("DELVE_ALERTS_EVAL_S")
+    )
+    alert_gpu_warn_c: Annotated[float, Field(ge=40, le=120)] = Field(
+        default=85.0, validation_alias=_env("DELVE_ALERT_GPU_WARN_C")
+    )
+    alert_gpu_alert_c: Annotated[float, Field(ge=40, le=120)] = Field(
+        default=90.0, validation_alias=_env("DELVE_ALERT_GPU_ALERT_C")
+    )
+    alert_down_after_s: Annotated[float, Field(ge=0, le=86_400)] = Field(
+        default=120.0, validation_alias=_env("DELVE_ALERT_DOWN_AFTER_S")
+    )
+    alert_runs_failed: Annotated[int, Field(ge=1, le=100)] = Field(
+        default=3, validation_alias=_env("DELVE_ALERT_RUNS_FAILED")
+    )
+    alert_push_failing_s: Annotated[float, Field(ge=60, le=7 * 86_400)] = Field(
+        default=1800.0, validation_alias=_env("DELVE_ALERT_PUSH_FAILING_S")
+    )
+    # the agent's gateway unit, as the machine's units name it (hermes_down speaks for it)
+    hermes_unit: str = Field(
+        default="hermes-gateway.service", validation_alias=_env("DELVE_HERMES_UNIT")
+    )
     # W2: watchers - agent.cron.list reconciliation, the judge's llama call, retention
     watch_reconcile_s: Annotated[float, Field(ge=0, le=86_400)] = Field(
         default=300.0, validation_alias=_env("DELVE_WATCH_RECONCILE_S")
