@@ -383,6 +383,8 @@ async def test_catch_up_within_an_hour_skip_after(sx: Env) -> None:
         await s.commit()
     sx.clock.at = local(2026, 10, 21, 9, 40)  # 9:00 is 40 min late, 8:00 is 100 min late
     sx.h.events()
+    told: list[tuple[str, datetime]] = []
+    sx.svc.on_missed = lambda view, missed: told.append((view["name"], missed))
     await sx.svc.tick()
     (run,) = await sx.runs()
     assert run.schedule_id == uuid.UUID(a["id"])
@@ -390,6 +392,7 @@ async def test_catch_up_within_an_hour_skip_after(sx: Env) -> None:
     assert late.next_run_at == local(2026, 10, 22, 8, 0) and late.last_run_at is None
     # I0: a missed time is said as a failure (the Inbox shows it) until the next run
     assert (late.last_status, late.last_error) == ("failed", "missed")
+    assert told == [("Late", local(2026, 10, 21, 8, 0))]  # C2: the timeline's row
     updated = {e["id"]: e for e in sx.events("schedule.updated")}
     assert set(updated) >= {a["id"], b["id"]}  # + the brief, timed on its first pass
 

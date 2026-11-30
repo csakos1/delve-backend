@@ -25,6 +25,7 @@ from delve.api import persona as persona_api
 from delve.api import schedules as schedules_api
 from delve.api import stats as stats_api
 from delve.api import system as system_api
+from delve.api import timeline as timeline_api
 from delve.api import watches as watches_api
 from delve.attachments import AttachmentStore
 from delve.brief import BriefService
@@ -46,6 +47,7 @@ from delve.runs.manager import RunManager, Timing
 from delve.schedules import ScheduleService
 from delve.stats import StatsService
 from delve.system import HelperClient, SystemService
+from delve.timeline import TimelineService
 from delve.watches import WatchService
 
 log = logging.getLogger("delve.app")
@@ -188,6 +190,21 @@ def create_app(
         app.state.inbox = InboxService(sessionmaker, hub, switch=lambda: system.switch)
         jobs = JobsService(sessionmaker, hub, push=push.terminal)
         app.state.jobs = jobs
+        timeline = TimelineService(
+            sessionmaker,
+            hub,
+            helper,
+            poll_s=settings.timeline_poll_s,
+            retention_days=settings.timeline_retention_days,
+            backfill_days=settings.timeline_backfill_days,
+            llama_unit=settings.llama_unit,
+        )
+        app.state.timeline = timeline
+        if settings.timeline_poll_s > 0:
+            machine.on_units = timeline.units
+            system.on_llama = timeline.llama
+            schedules.on_missed = timeline.missed
+            hub.add_listener(timeline.listener)
 
         async def side_work() -> bool:
             """Between runs: a watcher's verdict first (it may be a hit), then News."""
@@ -205,6 +222,7 @@ def create_app(
             await news.start()
             await jobs.start()
             await machine.start()
+            await timeline.start()
         log.info(
             "startup",
             extra={"version": __version__, "bind": settings.bind, "push": push.fcm is not None},
@@ -213,6 +231,7 @@ def create_app(
             yield
         finally:
             app.state.mirror.close()  # first: a waiting poll of the agent ends here
+            await timeline.close()
             await machine.close()
             await jobs.close()
             await news.close()
@@ -255,6 +274,7 @@ def create_app(
     app.include_router(inbox_api.router)
     app.include_router(jobs_api.router)
     app.include_router(machine_api.router)
+    app.include_router(timeline_api.router)
     app.include_router(ws.router)
 
     @app.get("/api/v1/health")

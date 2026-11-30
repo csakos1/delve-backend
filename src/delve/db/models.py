@@ -670,3 +670,32 @@ class InboxDone(Base):
     done_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
 
     __table_args__ = (Index(None, "done_at"),)
+
+
+class TimelineEvent(Base):
+    """One thing that happened on the machine (C2, `delve.timeline`). `at` is when it
+    happened, not when it was written; `(kind, ref)` is unique, so a boot, a package
+    transaction or a failed run read twice is one row. `title` and `subtitle` are written
+    by the backend; `detail` is the kind's own object."""
+
+    __tablename__ = "timeline_events"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    category: Mapped[str] = mapped_column(Text, nullable=False)
+    severity: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'info'"))
+    ref: Mapped[str] = mapped_column(Text, nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    subtitle: Mapped[str | None] = mapped_column(Text)
+    detail: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = _now()
+
+    __table_args__ = (
+        UniqueConstraint("kind", "ref"),
+        CheckConstraint("severity IN ('info','warn','alert')", name="severity"),
+        Index(None, "at", "id"),
+        Index(None, "category", "at"),
+    )

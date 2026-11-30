@@ -455,6 +455,8 @@ class MachineService:
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._signature: Any = None
+        # C2: told the units every time they were read (the timeline finds what changed)
+        self.on_units: Callable[[dict[str, Any]], None] | None = None
 
     @property
     def polling(self) -> bool:
@@ -488,6 +490,12 @@ class MachineService:
             ]
             if due:
                 await asyncio.gather(*(self._read(p) for p in due))
+            units = self._parts["units"]
+            if self.on_units is not None and units in due and units.error is None:
+                try:
+                    self.on_units(units_out(units.data, None, units.at))
+                except Exception:
+                    log.exception("the units' listener failed")
         self._announce()
 
     def view(self) -> dict[str, Any]:

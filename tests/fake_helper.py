@@ -50,6 +50,11 @@ class FakeHelper:
         self.disks: dict[str, Any] = copy.deepcopy(self.responses["disk.status/ok"])
         self.errors: dict[str, Any] = copy.deepcopy(self.responses["journal.errors/ok"])
         self.tail_units: set[str] = {"system:delve-backend.service"}
+        # C2: pacman.log - the transactions the helper would read; False: an older helper
+        self.pacman_verb = True
+        self.transactions: list[dict[str, Any]] = copy.deepcopy(
+            self.responses["pacman.log/ok"]["transactions"]
+        )
         self._server: socketserver.ThreadingUnixStreamServer | None = None
 
     def answer(self, verb: str, arg: str | None = None) -> dict[str, Any]:
@@ -102,6 +107,13 @@ class FakeHelper:
             data = self.responses["host.status/ok"]
         elif verb == "agent.incidents":
             data = self.responses[f"agent.incidents/{self.incidents}"]
+        elif verb == "pacman.log":
+            if not self.pacman_verb:
+                return {"ok": False, "error": "unknown_verb", "message": "unknown verb"}
+            since = int(arg or 0)
+            data = {"since": since, "running": False, "truncated": False,
+                    "transactions": [copy.deepcopy(t) for t in self.transactions
+                                     if t["started_at"] > since]}  # fmt: skip
         elif verb in MACHINE_VERBS and not self.machine_verbs:
             return {"ok": False, "error": "unknown_verb", "message": "unknown verb"}
         elif verb == "units.status":

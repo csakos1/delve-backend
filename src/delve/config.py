@@ -136,6 +136,21 @@ class Settings(BaseSettings):
     machine_poll_s: Annotated[float, Field(ge=0, le=3600)] = Field(
         default=60.0, validation_alias=_env("DELVE_MACHINE_POLL_S")
     )
+    # C2: the timeline - how often the helper is asked for package transactions (the
+    # agent's cron incidents every third time); 0 collects nothing at all
+    timeline_poll_s: Annotated[float, Field(ge=0, le=86_400)] = Field(
+        default=300.0, validation_alias=_env("DELVE_TIMELINE_POLL_S")
+    )
+    timeline_retention_days: Annotated[int, Field(ge=1, le=3650)] = Field(
+        default=90, validation_alias=_env("DELVE_TIMELINE_RETENTION_DAYS")
+    )
+    timeline_backfill_days: Annotated[int, Field(ge=0, le=3650)] = Field(
+        default=30, validation_alias=_env("DELVE_TIMELINE_BACKFILL_DAYS")
+    )
+    # the unit an app's stop and start act on, as the machine's units name it
+    llama_unit: str = Field(
+        default="llama-server.service", validation_alias=_env("DELVE_LLAMA_UNIT")
+    )
     # W2: watchers - agent.cron.list reconciliation, the judge's llama call, retention
     watch_reconcile_s: Annotated[float, Field(ge=0, le=86_400)] = Field(
         default=300.0, validation_alias=_env("DELVE_WATCH_RECONCILE_S")

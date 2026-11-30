@@ -361,8 +361,11 @@ async def test_stop_refused_while_a_run_is_active(sysenv: Sys) -> None:
 @pg
 async def test_stop_hold_start_release(sysenv: Sys) -> None:
     h, svc = sysenv.h, sysenv.svc
+    told: list[tuple[str, dict[str, Any]]] = []
+    svc.on_llama = lambda kind, **kw: told.append((kind, kw))
     await h.mgr.start()
     snap = await svc.stop_llama(force=False, by="pixel")
+    assert told == [("llama_stop", {"by": "pixel"})]
     assert snap["llama"]["status"] == "stopped" and snap["queue"] == {"active": 0, "queued": 0}
     assert sysenv.events("system.updated")[-1]["llama"]["status"] == "stopped"
 
@@ -716,6 +719,8 @@ async def test_snapshot_lists_the_models(sysenv: Sys) -> None:
 async def test_switch_loads_another_preset(sysenv: Sys) -> None:
     h, svc, helper = sysenv.h, sysenv.svc, sysenv.helper
     h.mgr.active_model = svc.active_model
+    told: list[tuple[str, dict[str, Any]]] = []
+    svc.on_llama = lambda kind, **kw: told.append((kind, kw))
     await h.mgr.start()
     snap = await svc.switch_llama("test-64k", force=False, by="pixel")
     assert helper.calls[:5] == [
@@ -743,6 +748,9 @@ async def test_switch_loads_another_preset(sysenv: Sys) -> None:
     sysenv.llama.health = "ok"  # loaded
     await _switched(sysenv, None)
     await h.settle()
+    ((kind, said),) = told
+    assert (kind, said["by"], said["previous"]) == ("llama_switch", "pixel", "Qwen3.8-27B · IQ4_XS")
+    assert said["model"] and isinstance(said["elapsed_s"], int)
     assert not h.mgr.held and svc.intent is None and await _switch_row(h.db) is None
     last = sysenv.events("system.updated")[-1]["llama"]
     assert (last["status"], last["model"], last["ctx"], last["switch"]) == (
@@ -793,6 +801,8 @@ async def test_failed_switch_goes_back(sysenv: Sys) -> None:
     h, svc, helper = sysenv.h, sysenv.svc, sysenv.helper
     pushes: list[tuple[str, dict[str, Any]]] = []
     svc._notify_switch = lambda state, **kw: pushes.append((state, kw))
+    told: list[tuple[str, dict[str, Any]]] = []
+    svc.on_llama = lambda kind, **kw: told.append((kind, kw))
     helper.start_to = "ok"  # the previous model loads at once when it is started again
     await h.mgr.start()
     await svc.switch_llama("test-crash", force=False, by="pixel")
@@ -813,6 +823,14 @@ async def test_failed_switch_goes_back(sysenv: Sys) -> None:
     assert pushes == [
         ("failed", {"to": "Broken on purpose", "back": "Qwen3.8-27B · IQ4_XS", "at": sw["at"]})
     ]
+    # C2: the timeline is told the same, with who asked
+    assert told == [
+        (
+            "llama_switch_failed",
+            {"by": "pixel", "model": "Broken on purpose", "previous": "Qwen3.8-27B · IQ4_XS",
+             "error": "exited", "down": False, "elapsed_s": sw["elapsed_s"]},
+        )
+    ]  # fmt: skip
     last = sysenv.events("system.updated")[-1]["llama"]
     assert (last["status"], last["preset"], last["switch"]["state"]) == ("running", MAIN, "failed")
 

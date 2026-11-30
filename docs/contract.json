@@ -1,5 +1,5 @@
 {
-  "api_revision": 26,
+  "api_revision": 27,
   "rest": [
     {
       "method": "GET",
@@ -354,6 +354,20 @@
     {
       "method": "POST",
       "path": "/api/v1/system/llama",
+      "query": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/timeline",
+      "query": [
+        "before",
+        "category",
+        "limit"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/timeline/{event_id}",
       "query": []
     },
     {
@@ -1076,6 +1090,88 @@
       "message": true,
       "priority": true
     },
+    "timeline": {
+      "data": "timeline_event[]",
+      "more": true,
+      "updated_at": true
+    },
+    "timeline_event": {
+      "at": true,
+      "category": true,
+      "detail": "object",
+      "id": true,
+      "kind": true,
+      "severity": true,
+      "subtitle": true,
+      "title": true
+    },
+    "timeline_boot": {
+      "boot_id": true
+    },
+    "timeline_backend_start": {
+      "revision": true,
+      "version": true
+    },
+    "timeline_unit": {
+      "active": true,
+      "description": true,
+      "down_s": true,
+      "result": true,
+      "scope": true,
+      "sub": true,
+      "unit": true
+    },
+    "timeline_llama": {
+      "by": true,
+      "down": true,
+      "elapsed_s": true,
+      "error": true,
+      "model": true,
+      "previous": true
+    },
+    "timeline_run": {
+      "conversation_id": true,
+      "error": true,
+      "origin": true,
+      "run_id": true
+    },
+    "timeline_schedule": {
+      "kind": true,
+      "missed_at": true,
+      "name": true,
+      "next_run_at": true,
+      "schedule_id": true
+    },
+    "timeline_packages": {
+      "command": true,
+      "downgraded": true,
+      "ended_at": true,
+      "installed": true,
+      "packages": "timeline_package[]",
+      "packages_truncated": true,
+      "pacnew": true,
+      "reinstalled": true,
+      "removed": true,
+      "result": true,
+      "started_at": true,
+      "upgraded": true,
+      "warnings": true
+    },
+    "timeline_package": {
+      "action": true,
+      "name": true,
+      "new": true,
+      "old": true
+    },
+    "timeline_incident": {
+      "error": true,
+      "first_seen": true,
+      "id": true,
+      "job": true,
+      "last_seen": true,
+      "state": true,
+      "type": true
+    },
     "stats_gpu": {
       "index": true,
       "name": true,
@@ -1330,6 +1426,10 @@
         "hermes",
         "llama",
         "queue"
+      ],
+      "timeline.updated": [
+        "latest_id",
+        "updated_at"
       ],
       "tool.completed": [
         "conversation_id",

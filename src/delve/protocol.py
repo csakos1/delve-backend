@@ -93,6 +93,9 @@ SERVER_EVENTS: Mapping[str, frozenset[str]] = {
     # C1 (API 26): the machine's picture changed (units, disks, the journal's error count;
     # the app re-reads GET /api/v1/machine; state: ok | warn | alert | unknown)
     "machine.updated": frozenset({"state", "updated_at"}),
+    # C2 (API 27): rows were added to the timeline (the app re-reads GET /api/v1/timeline;
+    # latest_id: the newest of them)
+    "timeline.updated": frozenset({"latest_id", "updated_at"}),
     "error": frozenset({"code", "message", "ref_id"}),
 }
 

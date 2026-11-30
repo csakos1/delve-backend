@@ -545,5 +545,139 @@
       }
     ],
     "smart_at": 1795993687
+  },
+  "pacman.log/ok": {
+    "since": 0,
+    "running": false,
+    "truncated": false,
+    "transactions": [
+      {
+        "started_at": 1795158031,
+        "ended_at": 1795158040,
+        "result": "completed",
+        "command": "pacman -Syu",
+        "installed": 1,
+        "upgraded": 3,
+        "downgraded": 0,
+        "reinstalled": 0,
+        "removed": 0,
+        "warnings": 2,
+        "pacnew": 1,
+        "packages": [
+          {
+            "action": "upgraded",
+            "name": "linux",
+            "old": "6.17.8.arch1-1",
+            "new": "6.17.9.arch1-1"
+          },
+          {
+            "action": "upgraded",
+            "name": "nvidia-open",
+            "old": "580.105.08-3",
+            "new": "580.105.08-4"
+          },
+          {
+            "action": "upgraded",
+            "name": "pacman-mirrorlist",
+            "old": "20260901-1",
+            "new": "20261101-1"
+          },
+          {
+            "action": "installed",
+            "name": "libfoo",
+            "old": null,
+            "new": "1:2.0-1"
+          }
+        ],
+        "packages_truncated": false
+      },
+      {
+        "started_at": 1795372202,
+        "ended_at": 1795372203,
+        "result": "completed",
+        "command": "pacman -Rns opencode-bin",
+        "installed": 0,
+        "upgraded": 0,
+        "downgraded": 0,
+        "reinstalled": 0,
+        "removed": 1,
+        "warnings": 0,
+        "pacnew": 0,
+        "packages": [
+          {
+            "action": "removed",
+            "name": "opencode-bin",
+            "old": "2.2.7-1",
+            "new": null
+          }
+        ],
+        "packages_truncated": false
+      },
+      {
+        "started_at": 1795424401,
+        "ended_at": 1795424402,
+        "result": "failed",
+        "command": "pacman -S --config /etc/pacman.conf -- extra/smartmontools",
+        "installed": 0,
+        "upgraded": 0,
+        "downgraded": 0,
+        "reinstalled": 0,
+        "removed": 0,
+        "warnings": 0,
+        "pacnew": 0,
+        "packages": [],
+        "packages_truncated": false
+      },
+      {
+        "started_at": 1795500000,
+        "ended_at": 1795500002,
+        "result": "interrupted",
+        "command": null,
+        "installed": 0,
+        "upgraded": 0,
+        "downgraded": 1,
+        "reinstalled": 1,
+        "removed": 0,
+        "warnings": 0,
+        "pacnew": 0,
+        "packages": [
+          {
+            "action": "reinstalled",
+            "name": "smartmontools",
+            "old": null,
+            "new": "7.5-1"
+          },
+          {
+            "action": "downgraded",
+            "name": "libbar",
+            "old": "2.1-1",
+            "new": "2.0-3"
+          }
+        ],
+        "packages_truncated": false
+      },
+      {
+        "started_at": 1795641301,
+        "ended_at": null,
+        "result": "unfinished",
+        "command": "pacman -U /home/operator/.cache/yay/delve-thing/delve-thing-1.0-1-x86_64.pkg.tar.zst",
+        "installed": 1,
+        "upgraded": 0,
+        "downgraded": 0,
+        "reinstalled": 0,
+        "removed": 0,
+        "warnings": 0,
+        "pacnew": 0,
+        "packages": [
+          {
+            "action": "installed",
+            "name": "delve-thing",
+            "old": null,
+            "new": "1.0-1"
+          }
+        ],
+        "packages_truncated": false
+      }
+    ]
   }
 }

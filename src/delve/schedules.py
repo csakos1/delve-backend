@@ -242,6 +242,8 @@ class ScheduleService:
         self._wakeup = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self.ticks = 0  # completed loop passes (tests)
+        # C2: told a time that passed unfired (TimelineService.missed)
+        self.on_missed: Callable[[dict[str, Any], datetime], None] | None = None
 
     # --- lifecycle -------------------------------------------------------------
 
@@ -576,6 +578,11 @@ class ScheduleService:
                    "next": out["next_run_at"]},
         )  # fmt: skip
         self._hub.publish("schedule.updated", out)
+        if self.on_missed is not None:
+            try:
+                self.on_missed(out, missed)
+            except Exception:
+                log.exception("the missed schedule's listener failed")
 
     async def _loop(self) -> None:
         while True:

@@ -29,6 +29,7 @@ from delve.db.models import (
     NewsTopic,
     Run,
     Schedule,
+    TimelineEvent,
     ToolStep,
     Watch,
     WatchItem,
@@ -67,6 +68,18 @@ from delve.serialize import (
 )
 from delve.stats import GpuBucket, RunRow, stats_out
 from delve.system import Parts, gpu_out, hermes_issues, model_out, switch_out, system_out
+from delve.timeline import (
+    Entry,
+    boot_entry,
+    event_out,
+    incident_entry,
+    llama_entry,
+    missed_entry,
+    packages_entry,
+    run_entry,
+    start_entry,
+    unit_entry,
+)
 from delve.watches import item_out, watch_out
 
 _T = datetime(2026, 1, 1, tzinfo=UTC)
@@ -268,6 +281,7 @@ def shapes() -> dict[str, Any]:
         # GET and PATCH /api/v1/jobs/settings (seconds: 10..600)
         "jobs_settings": _keys(jobs_settings_out(None)),
         **_machine_shapes(),
+        **_timeline_shapes(),
         "stats_gpu": {
             **_keys({"index": 0, "name": "n"}),
             "power": "stats_series",
@@ -331,6 +345,55 @@ def _machine_shapes() -> dict[str, Any]:
         # GET /api/v1/machine/logs?scope=&unit= (a watched or failed unit; else 404)
         "machine_log": log,
         "machine_log_line": _keys(log_out({"lines": [{"at": 1}]})["lines"][0]),
+    }
+
+
+def _timeline_shapes() -> dict[str, Any]:
+    """C2 (API 27). GET /api/v1/timeline?limit=&before=&category= -> timeline: the rows
+    newest first by `at`; `before`: the id of the last row shown; `more`: older rows
+    follow. GET /api/v1/timeline/{id} -> timeline_event with the whole `detail`.
+    category: system | llama | runs | packages | incidents; severity: info | warn | alert;
+    title and subtitle are English text written by the backend (subtitle may be null).
+    `detail` is the object of the row's kind: boot -> timeline_boot; backend_start ->
+    timeline_backend_start; unit_down | unit_up | unit_failed -> timeline_unit; llama_stop
+    | llama_start | llama_switch | llama_switch_failed -> timeline_llama; run_failed ->
+    timeline_run; schedule_missed -> timeline_schedule; packages -> timeline_packages
+    (`packages` only in the single row); incident_opened | incident_closed ->
+    timeline_incident. A kind an app does not know is shown by its title."""
+
+    def detail(entry: Entry | None) -> Any:
+        return _keys(entry.detail if entry is not None else {})
+
+    tx = {"started_at": 1, "result": "completed", "upgraded": 1,
+          "packages": [{"action": "upgraded", "name": "n"}]}  # fmt: skip
+    event = _keys(event_out(TimelineEvent(
+        id=1, at=_T, kind="boot", category="system", severity="info", ref="r", title="t",
+        detail={},
+    )))  # fmt: skip
+    event["detail"] = "object"
+    packages = detail(packages_entry(tx))
+    packages["packages"] = "timeline_package[]"
+    return {
+        "timeline": {"data": "timeline_event[]", "more": True, "updated_at": True},
+        "timeline_event": event,
+        "timeline_boot": detail(boot_entry({"boot_id": "b", "booted_at": 1})),
+        "timeline_backend_start": detail(start_entry(_T)),
+        # scope: system | operator | agent; active, sub, result: systemd's words (null for
+        # a failed unit nobody watches, which has `description`); down_s: unit_up only
+        "timeline_unit": detail(unit_entry("unit_down", _T, "system", {"unit": "u"})),
+        # by: the device's name; model, previous: the presets as shown; error (exited |
+        # timeout), down, elapsed_s: llama_switch_failed
+        "timeline_llama": detail(llama_entry("llama_stop", _T, by="d")),
+        # origin: app | late_approval | schedule | system
+        "timeline_run": detail(run_entry(_T, "r", "c", "e")),
+        "timeline_schedule": detail(missed_entry({"id": "s", "name": "n"}, _T)),
+        # result: completed | failed | interrupted | unfinished; the five counts are whole
+        # even where packages_truncated says that not every package is named
+        "timeline_packages": packages,
+        # action: upgraded | installed | removed | reinstalled | downgraded
+        "timeline_package": _keys({"action": "a", "name": "n", "old": None, "new": None}),
+        # state: detected | alerted | resolved | closed
+        "timeline_incident": detail(incident_entry(_T, {"id": "i"}, "detected")),
     }
 
 

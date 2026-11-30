@@ -46,6 +46,7 @@ fixtures) lives in [`delve-infra`](https://github.com/csakos1/delve-infra).
 | 22 | News texts for more stories (N4b, API 24): every story of the last day scored 6 or more; a failed article tried from the story's merged items; a summary from the feed's excerpt when no article came (`summary_basis`, `text_publisher`) | done |
 | 23 | Running commands (T6, API 25): the shell hook's reports with the desktop agent's token, the list for the apps (`GET /api/v1/jobs`, `jobs.updated`), progress and the time left, the push `terminal` at a command's end (phones only), `notify.terminal`, the thresholds as settings; nothing of a command is stored | done |
 | 24 | The machine's state (C1, API 26): units, disks and the journal's errors through the helper's read-only verbs, a verdict each (`GET /api/v1/machine`, `machine.updated`), the errors grouped and the tail of a watched or failed unit's journal for the apps, the brief's `machine`; nothing stored, no journal text in a push or for the model | done |
+| 25 | The timeline (C2, API 27): one row per thing that happened - a boot, a start of the backend, a watched unit down or back, a failed unit, what an app asked of llama-server, a failed run, a missed schedule, a pacman transaction, a cron incident (`GET /api/v1/timeline`, `timeline.updated`); kept 90 days, migration 0020 | done |
 
 ## Development
 
@@ -175,6 +176,8 @@ the desktop agent's instead.
 | `GET` | `/api/v1/machine` | `machine`: units, disks and the journal's error count, each with its `state` (`ok`, `warn`, `alert`, `unknown`); `?fresh=true` reads all three now; see "The machine's state" |
 | `GET` | `/api/v1/machine/errors` | `machine_errors`: the last 24 hours of the journal at priority err and worse, grouped by source (`data`: `machine_error[]`, the newest first); `?fresh=true` |
 | `GET` | `/api/v1/machine/logs?scope=&unit=` | `machine_log`: the last 50 journal lines of a watched or failed unit (`scope`: `system`, `operator`, `agent`); 404 `unit_not_found` for any other, 503 `helper_unavailable`, 502 `helper_failed` |
+| `GET` | `/api/v1/timeline?limit=&before=&category=` | `timeline`: what happened, newest first (`limit` 1-200, default 50; `before`: the id of the last row shown; `category`: `system`, `llama`, `runs`, `packages`, `incidents`); a transaction without its package names; 404 `event_not_found` for an unknown `before`; see "The timeline" |
+| `GET` | `/api/v1/timeline/{id}` | `timeline_event` with the whole `detail`; 404 `event_not_found` |
 | `GET` | `/api/v1/persona` | `persona`: the personal profile as it is now; see "Personal profile" |
 | `PUT` | `/api/v1/persona/profile` | `{sections: [{title, text, general?}]}` (at most 12, a text of at most 4000 characters) replaces the core → `persona`; 503 `persona_no_store`, `persona_not_writable` |
 | `PUT` | `/api/v1/persona/topics/{name}` | `{title, summary?, text, general?}` creates or replaces a topic file (`name`: lowercase letters, digits, `-`) → `persona`; 409 `too_many_topics` |
@@ -226,6 +229,7 @@ Server events: `conversation.created`, `conversation.updated`, `message.created`
 `watch.updated`, `watch.item`, `news.updated` (`{new, texts, updated_at}`),
 `inbox.updated` (`{open, updated_at}`), `jobs.updated` (`{running, updated_at}`, API 25),
 `machine.updated` (`{state, updated_at}`, API 26),
+`timeline.updated` (`{latest_id, updated_at}`, API 27),
 `error`, plus `keepalive` every 20 s, and
 `push` (API 21, see "Push notifications") on the socket of a device without an FCM token. Close codes: 4400 protocol error, 4401 unauthorized,
 4408 hello timeout or slow consumer.
@@ -697,6 +701,51 @@ parts still show. `machine.updated` (`{state, updated_at}`) says the picture cha
 a verdict, a count, a file system's whole percent - and carries nothing else; the apps
 re-read. Journal text goes to the paired apps on these two routes and nowhere else: not
 into a push, not into the brief, not to the model.
+
+### The timeline
+
+*(C2, API 27, migration 0020.)* What happened on the machine, one row each in
+`timeline_events`, written when it is noticed:
+
+| Kind | Category | Written when | `detail` |
+|---|---|---|---|
+| `boot` | `system` | the backend starts and the helper's `host.status` names a `boot_id` not seen yet; `at` is the boot | `timeline_boot` |
+| `backend_start` | `system` | the backend starts | `timeline_backend_start` |
+| `unit_down`, `unit_up` | `system` | a watched unit is not active in two pictures of the units at least 30 s apart (one restart between two pictures is not told; `at` is the first of them), and when it is active again (`down_s`) | `timeline_unit` |
+| `unit_failed` | `system` | a unit nobody watches appears among the failed ones | `timeline_unit` |
+| `llama_stop`, `llama_start`, `llama_switch`, `llama_switch_failed` | `llama` | an app stopped or started llama-server, a model switch ended (`by`: the device; `error`, `down` when the new model did not load) | `timeline_llama` |
+| `run_failed` | `runs` | a run ended as `failed` (not a cancelled one) | `timeline_run` |
+| `schedule_missed` | `runs` | a schedule's time passed while the machine was off; `at` is that time | `timeline_schedule` |
+| `packages` | `packages` | the helper's `pacman.log` (delve-infra D-65) has a transaction that started after the last one told; `at` is its end | `timeline_packages` |
+| `incident_opened`, `incident_closed` | `incidents` | one of the agent's cron incidents became `detected` or `alerted`, or stopped being so | `timeline_incident` |
+
+A row is `{id, at, kind, category, severity, title, subtitle, detail}`: `severity` is
+`info`, `warn` or `alert`, `title` and `subtitle` are English text written here, so an
+app can show a kind it does not know. `(kind, ref)` is unique in the table - a boot is
+its `boot_id`, a transaction its start, a failed run its id -, so what is read twice is
+one row. The list is ordered by `at`, when the thing happened, not by when it was
+written: a missed schedule stands before the boot that found it.
+
+The units come from the machine's state (above) every time it reads them; the first
+picture after a start is where the comparison begins, so a unit that was already down
+is told only when it returns. A stop or start an app asked for is told as that, and the
+unit's own change is left out for ten minutes after it (`DELVE_LLAMA_UNIT` names the
+unit, `llama-server.service`); a llama-server that dies by itself is a `unit_down`.
+Every `DELVE_TIMELINE_POLL_S` (300 s) the helper is asked for the package transactions
+since the last one told - the first time for those of the last
+`DELVE_TIMELINE_BACKFILL_DAYS` (30) -, every third time for the cron incidents, whose
+first look is only where they start. With `0` nothing is collected at all and the list
+stays as it is. Rows older than `DELVE_TIMELINE_RETENTION_DAYS` (90) are deleted once a
+day.
+
+The list leaves a transaction's package names out; `GET /api/v1/timeline/{id}` has
+them (at most 300, `packages_truncated` says when the helper named fewer than the
+counts). No journal text and no scriptlet output is in a row: a unit's row has its name
+and systemd's words for its state, a transaction the command line pacman logged (cut to
+200 characters, token-like runs masked by the helper). An incident's row carries the
+error line Hermes recorded for the job, as the morning brief does. Nothing of the
+timeline is pushed or handed to the model. `timeline.updated` (`{latest_id,
+updated_at}`) says that rows were added; the apps re-read.
 
 ### Personal profile
 

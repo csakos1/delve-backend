@@ -371,6 +371,8 @@ class SystemService:
         self._presets: tuple[float, dict[str, Any]] | None = None
         self._presets_error: str | None = None  # the last listing failure, logged once
         self.switch: dict[str, Any] | None = None  # state: switching | failed | down
+        # C2: told what an app asked of llama-server (TimelineService.llama)
+        self.on_llama: Callable[..., None] | None = None
 
     # --- lifecycle -------------------------------------------------------------
 
@@ -615,6 +617,13 @@ class SystemService:
 
     # --- control ---------------------------------------------------------------
 
+    def _tell(self, kind: str, **fields: Any) -> None:
+        if self.on_llama is not None:
+            try:
+                self.on_llama(kind, **fields)
+            except Exception:
+                log.exception("the llama listener failed")
+
     async def stop_llama(self, *, force: bool, by: str) -> dict[str, Any]:
         async with self._control:
             starting, self._starting = self._starting, None
@@ -643,6 +652,7 @@ class SystemService:
             if self.switch and self.switch.get("state") == "switching":
                 await self._set_switch(None)  # its watcher was cancelled above
             log.info("llama-server stopped", extra={"by": by, "stopped_run": active})
+            self._tell("llama_stop", by=by)
         return await self.publish()
 
     # --- switching the model (M) ------------------------------------------------
@@ -752,9 +762,16 @@ class SystemService:
         down = False
         try:
             outcome = await self._await_model(self._switch_restarts)
+            by = (self.switch or {}).get("by")
             if outcome == "ok":
                 await self._set_switch(None)
                 log.info("model switched", extra={"to": to, "s": round(time.monotonic() - started)})
+                listing = await self._listing()
+                self._tell(
+                    "llama_switch", by=by, model=self._label_of(listing, to) or to,
+                    previous=self._label_of(listing, prev) or prev,
+                    elapsed_s=round(time.monotonic() - started),
+                )  # fmt: skip
             else:
                 elapsed = round(time.monotonic() - started)
                 log.warning(
@@ -777,12 +794,17 @@ class SystemService:
                     switch_out(state, src=prev, to=to, by=was.get("by"), at=at, error=outcome,
                                elapsed_s=elapsed)
                 )  # fmt: skip
+                listing = await self._listing()
                 if self._notify_switch is not None:
-                    listing = await self._listing()
                     self._notify_switch(
                         state, to=self._label_of(listing, to) or to,
                         back=self._label_of(listing, prev), at=at,
                     )  # fmt: skip
+                self._tell(
+                    "llama_switch_failed", by=by, model=self._label_of(listing, to) or to,
+                    previous=self._label_of(listing, prev) or prev, error=outcome, down=down,
+                    elapsed_s=elapsed,
+                )  # fmt: skip
             if down:
                 # like a stop: the queue stays held until llama-server is healthy again
                 # (Start from the app, or the watch seeing it come up by itself)
@@ -810,6 +832,7 @@ class SystemService:
                 self.intent = "starting"
                 self._starting = asyncio.create_task(self._wait_ready(), name="llama-ready")
             log.info("llama-server starting", extra={"by": by})
+            self._tell("llama_start", by=by)
         return await self.publish()
 
     async def _wait_ready(self) -> None:

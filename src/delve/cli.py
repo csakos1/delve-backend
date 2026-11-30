@@ -54,9 +54,10 @@ HELPER_VERBS = (
     "journal.errors",
     "journal.tail",
     "disk.status",
+    "pacman.log",
 )
 ARG_VERBS = ("agent.cron.pause", "agent.cron.resume", "agent.cron.run", "llama.select",
-             "journal.tail")  # fmt: skip
+             "journal.tail", "pacman.log")  # fmt: skip
 
 
 def _db_url() -> str:
@@ -256,7 +257,8 @@ def build_parser() -> argparse.ArgumentParser:
     helper.add_argument(
         "arg",
         nargs="?",
-        help="a job id (agent.cron.*), a preset (llama.select), scope:unit (journal.tail)",
+        help="a job id (agent.cron.*), a preset (llama.select), scope:unit (journal.tail), "
+        "seconds since 1970 (pacman.log)",
     )
     return parser
 
@@ -298,7 +300,7 @@ async def _helper(verb: str, arg: str | None = None) -> int:
 
     path = Path(os.environ.get("DELVE_HELPER_SOCKET", "/run/delve-helper.sock"))
     timeout = CONTROL_TIMEOUT_S if verb in ("llama.start", "llama.stop") else STATUS_TIMEOUT_S
-    if verb in ("agent.incidents", "units.status", "journal.errors", "journal.tail"):
+    if verb in ("agent.incidents", "units.status", "journal.errors", "journal.tail", "pacman.log"):
         timeout = INCIDENTS_TIMEOUT_S
     elif verb.startswith("agent.cron."):
         timeout = CRON_TIMEOUT_S
