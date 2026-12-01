@@ -111,7 +111,7 @@ CLIENT_FRAMES: Mapping[str, tuple[frozenset[str], frozenset[str]]] = {
     "hello": (frozenset({"device_token"}), frozenset({"last_seq", "epoch"})),
     "chat.send": (
         frozenset({"text", "client_msg_id"}),
-        frozenset({"conversation_id", "thinking", "attachment_ids"}),
+        frozenset({"conversation_id", "thinking", "attachment_ids", "context"}),
     ),
     "conversation.set": (frozenset({"conversation_id"}), frozenset({"thinking", "archived"})),
     "run.stop": (frozenset({"run_id"}), frozenset()),

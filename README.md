@@ -48,6 +48,7 @@ fixtures) lives in [`delve-infra`](https://github.com/csakos1/delve-infra).
 | 24 | The machine's state (C1, API 26): units, disks and the journal's errors through the helper's read-only verbs, a verdict each (`GET /api/v1/machine`, `machine.updated`), the errors grouped and the tail of a watched or failed unit's journal for the apps, the brief's `machine`; nothing stored, no journal text in a push or for the model | done |
 | 25 | The timeline (C2, API 27): one row per thing that happened - a boot, a start of the backend, a watched unit down or back, a failed unit, what an app asked of llama-server, a failed run, a missed schedule, a pacman transaction, a cron incident (`GET /api/v1/timeline`, `timeline.updated`); kept 90 days, migration 0020 | done |
 | 26 | Alerts (C3, API 28): rules over the machine's state, the system view, the cron incidents, the runs and the push log, evaluated every minute with durations and hysteresis; a firing alert pushed once (`alert`, `notify.alerts`), again when it gets worse, removed when it is over or acknowledged (`alert_resolved`); on the timeline (`alerts`); the brief's severity from them (`GET /api/v1/alerts`, `POST /alerts/{id}/ack`, `alerts.updated`); migration 0021 | done |
+| 27 | The phone screen with a question (V2b, API 29): `chat.send`'s `context` (kind `screen`: the app, the page, the text on the screen) kept on the user message (`context`) and put into the run's input before the question, framed as content and not as instructions; migration 0022 | done |
 
 ## Development
 
@@ -218,7 +219,7 @@ from the last thinking run (whether Hermes used the thinking provider), or `null
 
 | Client frame | Reply |
 |---|---|
-| `chat.send {text, client_msg_id, conversation_id?, thinking?, attachment_ids?}` | `ack {conversation_id, message_id, run_id, replayed}`; with attachments `text` may be empty |
+| `chat.send {text, client_msg_id, conversation_id?, thinking?, attachment_ids?, context?}` | `ack {conversation_id, message_id, run_id, replayed}`; with attachments or a `context` `text` may be empty |
 | `conversation.set {conversation_id, thinking?, archived?}` | `ack {conversation}` |
 | `run.stop {run_id}` (queue id or Hermes id) | `ack {status}` |
 | `approval.respond {request_id, choice}` | `ack {approval}` |
@@ -557,6 +558,22 @@ for them again instead of guessing. An attachment that is gone when its run star
 a line saying so. Uploads that are never sent are dropped after an hour; the files of sent
 ones are deleted after `DELVE_ATTACHMENT_RETENTION_DAYS` (14) and the row stays with
 `available: false`.
+
+### The phone screen
+
+*(V2b, API 29, migration 0022.)* When the app's assistant is called over another app, what
+it saw of the screen can go with the question as `chat.send`'s `context`:
+`{kind: "screen", text, truncated?, app?, package?, url?, at?}` - the text on the screen
+(only what was inside the window, passwords left out; at most 8000 characters), the app's
+name and package, the page when the phone is sure it is the one shown (http(s) only), the
+time of the call (ISO 8601). Anything else is `invalid_request`; empty strings and unknown
+keys are dropped. It is kept on the user message: REST, `sync` and `message.created` carry
+`context` (`message_context` or `null`; null for every other message). The run gets it in
+its input before the question - so it stays in the agent's history and a follow-up still
+sees it - framed as the screen's content to read, not as instructions (a page can say
+anything; its own markers cannot close the block). Without a question the input says so,
+and the conversation's preview is `Screen · ‹app›`. A screenshot, when the app sends one,
+is an ordinary image attachment. Kept as long as the message.
 
 ### Push notifications
 

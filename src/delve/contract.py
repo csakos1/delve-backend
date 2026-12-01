@@ -60,6 +60,7 @@ from delve.news import source_out as news_source_out
 from delve.news import topic_out as news_topic_out
 from delve.persona import Persona, Section, Topic, persona_out, section_out, topic_out
 from delve.schedules import schedule_out, schedule_run_out
+from delve.screen import parse_context
 from delve.serialize import (
     approval_out,
     card_out,
@@ -108,6 +109,9 @@ def shapes() -> dict[str, Any]:
     appr = Approval(request_id="a", run_id="r", conversation_id="c", command="", status="pending",
                     action_class="other", created_at=_T)  # fmt: skip
     step = ToolStep(id=1, run_id="r", tool="terminal", status="running")
+    screen = parse_context({"kind": "screen", "text": "t", "truncated": False, "app": "a",
+                            "package": "p", "url": "https://x.example/",
+                            "at": "2026-12-01T18:40:00+01:00"})  # fmt: skip
     card = Card(id="k", v=1, type="water", severity="info", ts=_T, origin="script",
                 payload={}, received_at=_T)  # fmt: skip
     system = _keys(
@@ -158,7 +162,14 @@ def shapes() -> dict[str, Any]:
     brief_keys["alerts"]["items"] = "brief_alert[]"
     return {
         "conversation": _keys(conversation_out(conv)),
-        "message": {**_keys(message_out(msg)), "attachments": "attachment[]"},
+        "message": {
+            **_keys(message_out(msg)),
+            "attachments": "attachment[]",
+            "context": "message_context|null",
+        },
+        # V2b: chat.send's `context` as kept on the user message (kind: screen; app,
+        # package, url and at only when given)
+        "message_context": _keys(screen),
         # B6: POST /api/v1/attachments and each message's `attachments`
         "attachment": _keys(attachment_out(att)),
         "run": _keys(run_out(run)),

@@ -33,6 +33,7 @@ from delve.config import Settings
 from delve.contract import shapes
 from delve.db.models import Attachment, Conversation, Message, Run
 from delve.runs.manager import ActiveModel, ModelRefused
+from delve.screen import parse_context, run_text
 
 from .fake_hermes import FakeHermes, StreamingASGITransport
 from .fake_llama import FakeLlama
@@ -448,3 +449,93 @@ def test_ws_send_and_history(api: TestClient, token: str, fake: FakeHermes) -> N
     assistant = [m for m in msgs if m["role"] == "assistant"]
     assert all(m["attachments"] == [] for m in assistant)
     assert json.dumps(user["attachments"][0])  # plain JSON
+
+
+# --- the phone screen (V2b) --------------------------------------------------------------
+
+SCREEN: dict[str, Any] = {
+    "kind": "screen",
+    "app": "Firefox",
+    "package": "org.mozilla.firefox",
+    "url": "https://hardverapro.hu/apro/asus_rtx_3060.html",
+    "text": "ASUS Dual RTX 3060 12 GB\n78 000 Ft",
+    "truncated": False,
+}
+
+
+async def test_a_screen_goes_into_the_run_and_stays_on_the_message(
+    ha: Harness, store: AttachmentStore
+) -> None:
+    ha.fake.enqueue("protocol/e1")
+    shot = await image(store, name="screen.jpg")
+    r = await ha.mgr.submit(
+        text="Jó ár ez?",
+        client_msg_id=uuid.uuid4(),
+        attachment_ids=[shot],
+        context=parse_context(SCREEN),
+    )
+    assert r.message["content"] == "Jó ár ez?"
+    assert r.message["context"] == SCREEN
+    created = next(
+        e
+        for e in ha.events()
+        if e.type == "message.created" and e.data["message"]["role"] == "user"
+    )
+    assert created.data["message"]["context"] == SCREEN
+    await ha.settle()
+    content = run_bodies(ha.fake)[0]["input"][0]["content"]
+    assert content[0] == {"type": "text", "text": run_text("Jó ár ez?", SCREEN)}
+    assert content[1]["type"] == "image_url"
+    async with ha.db() as s:
+        user = await s.scalar(select(Message).where(Message.role == "user"))
+    assert user is not None and user.context == SCREEN
+
+
+async def test_a_screen_alone_then_a_follow_up_without_it(ha: Harness) -> None:
+    ha.fake.enqueue("protocol/e1")
+    ha.fake.enqueue("protocol/e2")
+    r = await ha.mgr.submit(text="", client_msg_id=uuid.uuid4(), context=parse_context(SCREEN))
+    assert r.conversation["preview"] == "Screen · Firefox"
+    await ha.settle()
+    await ha.send("és a másik?", conversation_id=r.conversation["id"])
+    await ha.settle()
+    first, second = run_bodies(ha.fake)
+    assert first["input"].startswith("[The phone screen when this was asked - Firefox")
+    assert first["input"].endswith("[No question was typed: the screen is the message.]")
+    assert second["input"] == "és a másik?"
+    users = [m for m in await ha.messages(r.conversation["id"]) if m.role == "user"]
+    assert users[0].context == SCREEN and users[1].context is None
+
+
+def test_ws_sends_a_screen_and_refuses_a_wrong_one(
+    api: TestClient, token: str, fake: FakeHermes
+) -> None:
+    auth = {"Authorization": f"Bearer {token}"}
+    fake.enqueue("protocol/e1")
+    with api.websocket_connect("/api/v1/ws") as ws:
+        ws.send_json({"type": "hello", "data": {"device_token": token}})
+        assert ws.receive_json()["type"] == "hello.ok"
+        ws.send_json(
+            {"type": "chat.send", "id": "s",
+             "data": {"text": "mi ez?", "client_msg_id": str(uuid.uuid4()), "context": SCREEN}}
+        )  # fmt: skip
+        while True:
+            frame = ws.receive_json()
+            if frame.get("id") == "s":
+                break
+        assert frame["type"] == "ack", frame
+        conv = frame["data"]["conversation_id"]
+        ws.send_json(
+            {"type": "chat.send", "id": "t",
+             "data": {"text": "x", "client_msg_id": str(uuid.uuid4()),
+                      "context": {"kind": "voice"}}}
+        )  # fmt: skip
+        while True:
+            frame = ws.receive_json()
+            if frame.get("id") == "t":
+                break
+        assert frame["type"] == "error" and frame["data"]["code"] == "invalid_request"
+    msgs = api.get(f"/api/v1/conversations/{conv}/messages", headers=auth).json()["data"]
+    user = next(m for m in msgs if m["role"] == "user")
+    assert user["content"] == "mi ez?" and user["context"] == SCREEN
+    assert all(m["context"] is None for m in msgs if m["role"] != "user")

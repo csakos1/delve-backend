@@ -31,6 +31,7 @@ from delve.events import EventHub, Subscription
 from delve.push import Presence
 from delve.runs.approvals import ApprovalError, ApprovalService
 from delve.runs.manager import InvalidRequest, ModelRefused, NotFound, RunManager
+from delve.screen import ContextError, parse_context
 from delve.serialize import conversation_out
 from delve.status import snapshot
 
@@ -240,6 +241,10 @@ async def _chat_send(data: dict[str, Any], mgr: RunManager) -> dict[str, Any]:
     except ValueError as exc:
         raise ProtocolError("invalid_request", "client_msg_id must be a UUID") from exc
     attachment_ids = _attachment_ids(data)
+    try:
+        context = parse_context(data.get("context"))
+    except ContextError as exc:
+        raise ProtocolError("invalid_request", str(exc)) from exc
     conv_id = data.get("conversation_id")
     if conv_id is not None and not isinstance(conv_id, str):
         raise ProtocolError("invalid_request", "conversation_id must be a string")
@@ -249,6 +254,7 @@ async def _chat_send(data: dict[str, Any], mgr: RunManager) -> dict[str, Any]:
         conversation_id=conv_id,
         thinking=_opt_bool(data, "thinking"),
         attachment_ids=attachment_ids,
+        context=context,
     )
     return {
         "conversation_id": result.conversation["id"],

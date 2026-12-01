@@ -69,6 +69,7 @@ def message_out(m: Message, attachments: list[dict[str, Any]] | None = None) -> 
         "client_msg_id": str(m.client_msg_id) if m.client_msg_id else None,
         "created_at": iso(m.created_at),
         "attachments": attachments or [],
+        "context": m.context,
     }
 
 

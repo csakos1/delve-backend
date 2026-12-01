@@ -128,6 +128,8 @@ class Message(Base):
     hermes_message_id: Mapped[str | None] = mapped_column(Text)
     client_msg_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), unique=True)
     status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'final'"))
+    # what went with a user message besides its text: the phone screen (V2b, screen.py)
+    context: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = _now()
 
     __table_args__ = (

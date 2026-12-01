@@ -1,5 +1,5 @@
 {
-  "api_revision": 28,
+  "api_revision": 29,
   "rest": [
     {
       "method": "GET",
@@ -444,6 +444,7 @@
       "attachments": "attachment[]",
       "client_msg_id": true,
       "content": true,
+      "context": "message_context|null",
       "conversation_id": true,
       "created_at": true,
       "id": true,
@@ -452,6 +453,15 @@
       "role": true,
       "run_id": true,
       "status": true
+    },
+    "message_context": {
+      "app": true,
+      "at": true,
+      "kind": true,
+      "package": true,
+      "text": true,
+      "truncated": true,
+      "url": true
     },
     "attachment": {
       "available": true,
@@ -1250,6 +1260,7 @@
         ],
         "optional": [
           "attachment_ids",
+          "context",
           "conversation_id",
           "thinking"
         ]

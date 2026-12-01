@@ -54,6 +54,8 @@ from delve.hermes.sse import HermesEvent, HermesProtocolError
 from delve.llama import LlamaClient
 from delve.runs import late, steps
 from delve.runs.context import ContextMeter, Measurement
+from delve.screen import label as screen_label
+from delve.screen import run_text
 from delve.serialize import (
     CONTEXT_WARN_PCT,
     approval_out,
@@ -267,6 +269,7 @@ class RunManager:
         origin: str = "app",
         schedule_id: uuid.UUID | None = None,
         attachment_ids: Sequence[uuid.UUID] = (),
+        context: dict[str, Any] | None = None,
     ) -> SubmitResult:
         """Queue a user message as a run.
 
@@ -274,11 +277,13 @@ class RunManager:
         `thinking` instead of the conversation's, and a new conversation it opens has
         origin `schedule`. `attachment_ids` (B6) are bound to the message in the same
         transaction; with attachments the text may be empty. AttachmentError for an
-        attachment the rules refuse.
+        attachment the rules refuse. `context` (V2b, `screen.parse_context`) is kept on
+        the message and goes into the run's input before the text, which may then be
+        empty too.
         """
         if attachment_ids and self._attachments is None:
             raise InvalidRequest("attachments are not available")
-        if not text.strip() and not attachment_ids:
+        if not text.strip() and not attachment_ids and context is None:
             raise InvalidRequest("empty message")
         if len(text) > MAX_INPUT_CHARS:
             raise InvalidRequest(f"message longer than {MAX_INPUT_CHARS} characters")
@@ -310,13 +315,14 @@ class RunManager:
                 role="user",
                 content=text,
                 client_msg_id=client_msg_id,
+                context=context,
             )
             run = Run(
                 run_id=run_id,
                 conversation_id=conv.id,
                 idempotency_key=uuid.uuid4(),
                 status="queued",
-                input=text,
+                input=run_text(text, context),
                 thinking=conv.thinking if schedule_id is None else bool(thinking),
                 origin=origin,
                 schedule_id=schedule_id,
@@ -331,7 +337,12 @@ class RunManager:
                 if text_only and any(a.kind == "image" for a in bound):
                     # nothing is committed yet: leaving here rolls the message back
                     raise ModelRefused("model_no_vision", "the loaded model cannot read images")
-            conv.preview = preview_text(text) or attachments_preview(bound) or conv.preview
+            conv.preview = (
+                preview_text(text)
+                or (screen_label(context) if context is not None else None)
+                or attachments_preview(bound)
+                or conv.preview
+            )
             try:
                 await s.commit()
             except IntegrityError:
