@@ -1,5 +1,5 @@
 {
-  "api_revision": 29,
+  "api_revision": 30,
   "rest": [
     {
       "method": "GET",
@@ -362,6 +362,11 @@
       "query": []
     },
     {
+      "method": "POST",
+      "path": "/api/v1/stt",
+      "query": []
+    },
+    {
       "method": "GET",
       "path": "/api/v1/system",
       "query": []
@@ -472,6 +477,11 @@
       "message_id": true,
       "mime": true,
       "size_bytes": true
+    },
+    "stt_result": {
+      "ms": true,
+      "seconds": true,
+      "text": true
     },
     "run": {
       "conversation_id": true,

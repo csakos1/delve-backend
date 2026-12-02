@@ -42,6 +42,7 @@ async def test_meta(env: pytest.MonkeyPatch) -> None:
     assert body["server_version"] == __version__
     assert body["hermes_expected_version"] == "0.22.2"
     assert body["approval_timeout_s"] == 300
+    assert body["stt_max_s"] == 60.0
     assert "test-key" not in r.text
 
 

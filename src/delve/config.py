@@ -98,6 +98,17 @@ class Settings(BaseSettings):
     helper_socket: Path = Field(
         default=Path("/run/delve-helper.sock"), validation_alias=_env("DELVE_HELPER_SOCKET")
     )
+    # V3a: speech to text (delve-infra stt/, delve-stt.socket) and the corrections applied
+    # to its text; the longest recording taken (the recognizer's own limit is 120 s)
+    stt_socket: Path = Field(
+        default=Path("/run/delve-stt.sock"), validation_alias=_env("DELVE_STT_SOCKET")
+    )
+    stt_fixes: Path | None = Field(
+        default=Path("/etc/delve/stt-fixes.conf"), validation_alias=_env("DELVE_STT_FIXES")
+    )
+    stt_max_s: Annotated[float, Field(ge=5, le=120)] = Field(
+        default=60.0, validation_alias=_env("DELVE_STT_MAX_S")
+    )
     llama_start_wait_s: Annotated[float, Field(gt=0, le=1800)] = Field(
         default=180.0, validation_alias=_env("DELVE_LLAMA_START_WAIT_S")
     )

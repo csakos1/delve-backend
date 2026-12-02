@@ -1,11 +1,13 @@
 """Command line: `delve-backend [serve]`, `delve-backend pair`,
-`delve-backend token {create,list,revoke}`, `delve-backend news {import,export,rescore,split}` and
-`delve-backend helper <verb>`.
+`delve-backend token {create,list,revoke}`, `delve-backend news {import,export,rescore,split}`,
+`delve-backend helper <verb>` and `delve-backend stt [FILE]`.
 
 The token commands only need the database (DELVE_DATABASE_URL), like Alembic, so they
 work without the Hermes key in the environment. `helper` talks to the privileged helper's
 socket (DELVE_HELPER_SOCKET) exactly as the server does - `sudo delve helper gpu.status`
-checks the socket, its group and the helper in one go.
+checks the socket, its group and the helper in one go. `stt` does the same with the
+speech recognizer (DELVE_STT_SOCKET, the corrections of DELVE_STT_FIXES):
+`sudo delve stt < question.wav`.
 """
 
 from __future__ import annotations
@@ -260,6 +262,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="a job id (agent.cron.*), a preset (llama.select), scope:unit (journal.tail), "
         "seconds since 1970 (pacman.log)",
     )
+    stt = sub.add_parser("stt", help="transcribe a recording (as the backend would)")
+    stt.add_argument("file", nargs="?", default="-", help="the audio; - or none: stdin")
+    stt.add_argument("--health", action="store_true", help="only ask whether it answers")
     return parser
 
 
@@ -316,6 +321,51 @@ async def _helper(verb: str, arg: str | None = None) -> int:
     return 0
 
 
+def _read_audio(file: str) -> bytes | None:
+    """The recording from a file or stdin; None (and a line on stderr) when it cannot be."""
+    from delve.stt import MAX_AUDIO_BYTES
+
+    try:
+        if file == "-":
+            audio = sys.stdin.buffer.read(MAX_AUDIO_BYTES + 1)
+        else:
+            with open(file, "rb") as f:
+                audio = f.read(MAX_AUDIO_BYTES + 1)
+    except OSError as exc:
+        print(f"stt: cannot read {file}: {exc.strerror}", file=sys.stderr)
+        return None
+    if not audio or len(audio) > MAX_AUDIO_BYTES:
+        print(f"stt: give 1 to {MAX_AUDIO_BYTES} bytes of audio", file=sys.stderr)
+        return None
+    return audio
+
+
+async def _stt(audio: bytes | None) -> int:
+    """`audio` None: only the health answer."""
+    from delve.stt import Fixes, SttClient, SttFailed, apply_fixes, stt_out
+
+    path = Path(os.environ.get("DELVE_STT_SOCKET", "/run/delve-stt.sock"))
+    client = SttClient(path)
+    try:
+        if audio is None:
+            print(json.dumps(await client.health(), indent=1))
+            return 0
+        t = await client.transcribe(audio, max_s=float(os.environ.get("DELVE_STT_MAX_S", "60")))
+    except SttFailed as exc:
+        print(f"stt: {exc.code}: {exc.message}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # SttUnavailable and anything unexpected, one line
+        print(f"stt not reachable at {path}: {exc}", file=sys.stderr)
+        return 2
+    fixes = Fixes(Path(os.environ.get("DELVE_STT_FIXES", "/etc/delve/stt-fixes.conf")))
+    text, fixed = apply_fixes(fixes.rules(), t.text)
+    out = stt_out(t) | {"text": text}
+    if fixed:
+        out["heard"] = t.text
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command in (None, "serve"):
@@ -326,6 +376,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"helper: {args.verb} {need}", file=sys.stderr)
             return 2
         return asyncio.run(_helper(args.verb, args.arg))
+    if args.command == "stt":
+        if args.health:
+            return asyncio.run(_stt(None))
+        audio = _read_audio(args.file)
+        return 2 if audio is None else asyncio.run(_stt(audio))
     try:
         return _db_commands(args)
     except ProgrammingError as exc:

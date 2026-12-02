@@ -49,6 +49,7 @@ fixtures) lives in [`delve-infra`](https://github.com/csakos1/delve-infra).
 | 25 | The timeline (C2, API 27): one row per thing that happened - a boot, a start of the backend, a watched unit down or back, a failed unit, what an app asked of llama-server, a failed run, a missed schedule, a pacman transaction, a cron incident (`GET /api/v1/timeline`, `timeline.updated`); kept 90 days, migration 0020 | done |
 | 26 | Alerts (C3, API 28): rules over the machine's state, the system view, the cron incidents, the runs and the push log, evaluated every minute with durations and hysteresis; a firing alert pushed once (`alert`, `notify.alerts`), again when it gets worse, removed when it is over or acknowledged (`alert_resolved`); on the timeline (`alerts`); the brief's severity from them (`GET /api/v1/alerts`, `POST /alerts/{id}/ack`, `alerts.updated`); migration 0021 | done |
 | 27 | The phone screen with a question (V2b, API 29): `chat.send`'s `context` (kind `screen`: the app, the page, the text on the screen) kept on the user message (`context`) and put into the run's input before the question, framed as content and not as instructions; migration 0022 | done |
+| 28 | Speech to text (V3a, API 30): `POST /api/v1/stt` takes a recording and answers its text through `delve-stt` on the machine (delve-infra, D-66: Parakeet on the CPU over a unix socket), with the corrections of `/etc/delve/stt-fixes.conf` applied; nothing stored, no text in the log; `delve-backend stt` | done |
 
 ## Development
 
@@ -158,6 +159,7 @@ the desktop agent's instead.
 | `GET` | `/api/v1/schedules/{id}/runs?before=&limit=` | API 22: the schedule's runs, newest first → `{data: [schedule_run], next_before}` (`run` + `conversation_title`; `limit` 1–50, default 20; `before` the `queued_at` a page ends at; the brief writes cards, so its list is empty); 404 `schedule_not_found` |
 | `GET` | `/api/v1/stats?range=24h\|7d\|30d` | the Observability view (below); 422 for another range |
 | `POST` | `/api/v1/attachments?kind=image\|file&filename=` | the raw bytes as the body, the type in `Content-Type` → 201 `attachment`; 413 `too_large`, 415 `unsupported_image`, 422 `empty` |
+| `POST` | `/api/v1/stt` | API 30: the recording as the raw body (WAV; FLAC, MP3, Ogg too) → `stt_result` `{text, seconds, ms}`; 413 `too_large` (4 MiB), 422 `empty`, `bad_audio`, `too_long` (`DELVE_STT_MAX_S`, 60 s), 503 `stt_unavailable`, 502 `stt_failed`; see "Speech recognition" |
 | `GET` | `/api/v1/attachments/{id}` | the bytes (images `inline`, files `attachment`); 404 `attachment_not_found`, 410 `attachment_gone` |
 | `POST` | `/api/v1/attachments/{id}/copy` | a new, unsent upload with the same content ("send again") → 201 `attachment`; 410 `attachment_gone` |
 | `GET` | `/api/v1/watches` | `{data: [watch]}` (not deleted ones), by name |
@@ -202,7 +204,7 @@ the desktop agent's instead.
 | `DELETE` | `/api/v1/news/sources/{id}` | 204 |
 | `GET` | `/api/v1/news/settings` | `news_settings`: `{setup, digest_at, push, push_max}` |
 | `PATCH` | `/api/v1/news/settings` | any of them → `news_settings` |
-| `GET` | `/api/v1/meta` | no auth: `{server_version, api_revision, revision, python, …}` |
+| `GET` | `/api/v1/meta` | no auth: `{server_version, api_revision, revision, python, …, stt_max_s}` (`stt_max_s`: the longest recording `POST /stt` takes, API 30) |
 | `WS` | `/api/v1/ws` | see below |
 
 ### WebSocket
@@ -574,6 +576,35 @@ sees it - framed as the screen's content to read, not as instructions (a page ca
 anything; its own markers cannot close the block). Without a question the input says so,
 and the conversation's preview is `Screen · ‹app›`. A screenshot, when the app sends one,
 is an ordinary image attachment. Kept as long as the message.
+
+### Speech recognition
+
+*(V3a, API 30.)* A question the app recorded goes to `POST /api/v1/stt` as the raw body and
+comes back as text, which the app then sends like a typed one. The backend passes the audio
+to `delve-stt` on the same machine (delve-infra `stt/`, decision D-66: NVIDIA's Parakeet
+TDT 0.6B v3 through whisper.cpp, on the CPU, loaded by the first request and kept) over
+`DELVE_STT_SOCKET` (`/run/delve-stt.sock`, root:delve 0660): one JSON line
+`{"op": "transcribe", "bytes": N, "max_s": S}` and the audio's bytes in, one JSON line out,
+the helper's shape. The recognizer decodes WAV, FLAC, MP3 and Ogg Vorbis at any rate, mono
+or stereo; the app sends 16 kHz mono WAV. A recording is at most 4 MiB and
+`DELVE_STT_MAX_S` seconds (60; the recognizer's own limit is 120), the app reads the latter
+from `/meta` (`stt_max_s`). Nothing of it is stored, and the log has the length, the times
+and the character count, never the text.
+
+The model hears a few words wrong every time - names and commands it never learned
+(`Lámba szervert` for `llama-servert`, `siafoknál` for `Siófoknál`). `DELVE_STT_FIXES`
+(`/etc/delve/stt-fixes.conf`; the format and a start in
+[`deploy/stt-fixes.example.conf`](deploy/stt-fixes.example.conf)) lists corrections: one rule
+per line, `pattern => replacement`, a Python regular expression matched regardless of case,
+applied in order to the text before the app gets it. The file is read again when it
+changes; a rule that does not compile is left out and logged once. Only the stem needs a
+rule, the Hungarian suffix stays.
+
+```sh
+sudo install -m 0644 deploy/stt-fixes.example.conf /etc/delve/stt-fixes.conf
+sudo delve stt < question.wav       # as the server would: the text, "heard" if a rule changed it
+sudo delve stt --health             # the model, the threads, the version
+```
 
 ### Push notifications
 

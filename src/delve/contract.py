@@ -70,6 +70,7 @@ from delve.serialize import (
     step_out,
 )
 from delve.stats import GpuBucket, RunRow, stats_out
+from delve.stt import Transcript, stt_out
 from delve.system import Parts, gpu_out, hermes_issues, model_out, switch_out, system_out
 from delve.timeline import (
     Entry,
@@ -172,6 +173,8 @@ def shapes() -> dict[str, Any]:
         "message_context": _keys(screen),
         # B6: POST /api/v1/attachments and each message's `attachments`
         "attachment": _keys(attachment_out(att)),
+        # V3a: POST /api/v1/stt
+        "stt_result": _keys(stt_out(Transcript(text="t", seconds=1.0, ms=1))),
         "run": _keys(run_out(run)),
         "open_run": _keys({**run_out(run), "position": 0}),
         "approval": _keys(approval_out(appr)),

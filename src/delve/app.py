@@ -26,6 +26,7 @@ from delve.api import news as news_api
 from delve.api import persona as persona_api
 from delve.api import schedules as schedules_api
 from delve.api import stats as stats_api
+from delve.api import stt as stt_api
 from delve.api import system as system_api
 from delve.api import timeline as timeline_api
 from delve.api import watches as watches_api
@@ -48,6 +49,7 @@ from delve.runs.approvals import ApprovalService
 from delve.runs.manager import RunManager, Timing
 from delve.schedules import ScheduleService
 from delve.stats import StatsService
+from delve.stt import Fixes, SpeechService, SttClient
 from delve.system import HelperClient, SystemService
 from delve.timeline import TimelineService
 from delve.watches import WatchService
@@ -289,6 +291,9 @@ def create_app(
     app.state.presence = Presence()
     app.state.mirror = MirrorService()
     app.state.persona = PersonaStore(settings.persona_dir)
+    app.state.stt = SpeechService(
+        SttClient(settings.stt_socket), Fixes(settings.stt_fixes), max_s=settings.stt_max_s
+    )
     app.include_router(rest.router)
     app.include_router(devices.router)
     app.include_router(system_api.router)
@@ -304,6 +309,7 @@ def create_app(
     app.include_router(machine_api.router)
     app.include_router(timeline_api.router)
     app.include_router(alerts_api.router)
+    app.include_router(stt_api.router)
     app.include_router(ws.router)
 
     @app.get("/api/v1/health")
@@ -330,6 +336,7 @@ def create_app(
             "python": platform.python_version(),
             "hermes_expected_version": settings.hermes_expected_version,
             "approval_timeout_s": settings.hermes_approval_timeout_s,
+            "stt_max_s": settings.stt_max_s,
         }
 
     return app
