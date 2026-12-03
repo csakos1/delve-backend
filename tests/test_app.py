@@ -43,6 +43,7 @@ async def test_meta(env: pytest.MonkeyPatch) -> None:
     assert body["hermes_expected_version"] == "0.22.2"
     assert body["approval_timeout_s"] == 300
     assert body["stt_max_s"] == 60.0
+    assert body["tts"] is False  # no voice in the tests' environment
     assert "test-key" not in r.text
 
 

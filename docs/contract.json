@@ -1,5 +1,5 @@
 {
-  "api_revision": 30,
+  "api_revision": 31,
   "rest": [
     {
       "method": "GET",
@@ -364,7 +364,9 @@
     {
       "method": "POST",
       "path": "/api/v1/stt",
-      "query": []
+      "query": [
+        "speak"
+      ]
     },
     {
       "method": "GET",
@@ -388,6 +390,16 @@
     {
       "method": "GET",
       "path": "/api/v1/timeline/{event_id}",
+      "query": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/tts",
+      "query": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/tts/prepare",
       "query": []
     },
     {
@@ -482,6 +494,10 @@
       "ms": true,
       "seconds": true,
       "text": true
+    },
+    "tts_plan": {
+      "cut": true,
+      "segments": true
     },
     "run": {
       "conversation_id": true,

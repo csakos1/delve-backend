@@ -25,7 +25,7 @@ import contextlib
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -373,6 +373,9 @@ class SystemService:
         self.switch: dict[str, Any] | None = None  # state: switching | failed | down
         # C2: told what an app asked of llama-server (TimelineService.llama)
         self.on_llama: Callable[..., None] | None = None
+        # V3c: awaited before llama-server is started, so the voice gives the card back
+        # (VoiceService.before_llama_start)
+        self.before_start: Callable[[], Awaitable[None]] | None = None
 
     # --- lifecycle -------------------------------------------------------------
 
@@ -617,6 +620,24 @@ class SystemService:
 
     # --- control ---------------------------------------------------------------
 
+    def llama_busy(self) -> bool:
+        """llama-server is being started, stopped or switched: its memory is not settled
+        (V3c: the voice does not load now)."""
+        return (
+            self._control.locked()
+            or self.intent == "starting"
+            or (self.switch or {}).get("state") == "switching"
+        )
+
+    async def _start_llama_unit(self) -> None:
+        """`llama.start` through the helper, after the voice has given the card back."""
+        if self.before_start is not None:
+            try:
+                await self.before_start()
+            except Exception:
+                log.exception("before llama-server starts")
+        await self._helper.call("llama.start", timeout_s=CONTROL_TIMEOUT_S)
+
     def _tell(self, kind: str, **fields: Any) -> None:
         if self.on_llama is not None:
             try:
@@ -661,7 +682,7 @@ class SystemService:
         await self._helper.call("llama.stop", timeout_s=CONTROL_TIMEOUT_S)
         await self._helper.call("llama.select", arg=preset, timeout_s=STATUS_TIMEOUT_S)
         self._presets = None
-        await self._helper.call("llama.start", timeout_s=CONTROL_TIMEOUT_S)
+        await self._start_llama_unit()
 
     async def switch_llama(self, model: str, *, force: bool, by: str) -> dict[str, Any]:
         """Load another preset. While llama-server is stopped only the selection changes
@@ -711,7 +732,7 @@ class SystemService:
                     # half done: start whatever is selected now and release once it is up
                     self._presets = None
                     with contextlib.suppress(HelperUnavailable, HelperFailed):
-                        await self._helper.call("llama.start", timeout_s=CONTROL_TIMEOUT_S)
+                        await self._start_llama_unit()
                     self.intent = "starting"
                     self._starting = asyncio.create_task(self._wait_ready(), name="llama-ready")
                     raise
@@ -826,7 +847,7 @@ class SystemService:
 
     async def start_llama(self, *, by: str) -> dict[str, Any]:
         async with self._control:
-            await self._helper.call("llama.start", timeout_s=CONTROL_TIMEOUT_S)
+            await self._start_llama_unit()
             # the queue stays held (and the stored intent stays) until the model is loaded
             if self._starting is None:
                 self.intent = "starting"

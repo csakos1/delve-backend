@@ -109,6 +109,17 @@ class Settings(BaseSettings):
     stt_max_s: Annotated[float, Field(ge=5, le=120)] = Field(
         default=60.0, validation_alias=_env("DELVE_STT_MAX_S")
     )
+    # V3c: speech (delve-infra tts/, delve-tts.socket), the words it says wrong written as it
+    # should say them, and how much of an answer is read before "the rest is on the screen"
+    tts_socket: Path = Field(
+        default=Path("/run/delve-tts.sock"), validation_alias=_env("DELVE_TTS_SOCKET")
+    )
+    tts_say: Path | None = Field(
+        default=Path("/etc/delve/tts-say.conf"), validation_alias=_env("DELVE_TTS_SAY")
+    )
+    tts_read_max: Annotated[int, Field(ge=200, le=20000)] = Field(
+        default=1500, validation_alias=_env("DELVE_TTS_READ_MAX")
+    )
     llama_start_wait_s: Annotated[float, Field(gt=0, le=1800)] = Field(
         default=180.0, validation_alias=_env("DELVE_LLAMA_START_WAIT_S")
     )

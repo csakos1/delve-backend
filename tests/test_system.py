@@ -399,6 +399,40 @@ async def test_stop_hold_start_release(sysenv: Sys) -> None:
 
 
 @pg
+async def test_the_voice_gives_the_card_back_before_llama_starts(sysenv: Sys) -> None:
+    """V3c: the voice is asked to unload before every llama.start - Start, a switch, the
+    way back - and is not asked to speak while llama-server is starting or switching."""
+    svc, helper = sysenv.svc, sysenv.helper
+    seen: list[tuple[int, bool, bool]] = []  # llama.start so far, the new preset selected, busy
+
+    async def before() -> None:
+        selected = "llama.select test-64k" in helper.calls
+        seen.append((helper.calls.count("llama.start"), selected, svc.llama_busy()))
+
+    svc.before_start = before
+    assert not svc.llama_busy()
+    await svc.stop_llama(force=False, by="pixel")
+    await svc.start_llama(by="pixel")
+    assert seen == [(0, False, True)] and helper.calls.count("llama.start") == 1
+    assert svc.llama_busy()  # starting: the model is loading
+    sysenv.llama.health = "ok"
+    await _until(lambda: _not(svc.llama_busy()))
+    await svc.switch_llama("test-64k", force=False, by="pixel")
+    assert seen[1] == (1, True, True) and helper.calls.count("llama.start") == 2
+    assert svc.llama_busy()
+
+    async def broken() -> None:
+        raise RuntimeError("the voice fell over")
+
+    svc.before_start = broken  # never holds llama-server
+    sysenv.llama.health = "ok"
+    await _switched(sysenv, None)
+    await svc.stop_llama(force=False, by="pixel")
+    await svc.start_llama(by="pixel")
+    assert helper.calls.count("llama.start") == 3
+
+
+@pg
 async def test_start_gives_up_waiting(sysenv: Sys) -> None:
     svc = sysenv.svc
     svc._start_wait_s = 0.2

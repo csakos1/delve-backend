@@ -29,6 +29,7 @@ from delve.api import stats as stats_api
 from delve.api import stt as stt_api
 from delve.api import system as system_api
 from delve.api import timeline as timeline_api
+from delve.api import tts as tts_api
 from delve.api import watches as watches_api
 from delve.attachments import AttachmentStore
 from delve.brief import BriefService
@@ -52,6 +53,7 @@ from delve.stats import StatsService
 from delve.stt import Fixes, SpeechService, SttClient
 from delve.system import HelperClient, SystemService
 from delve.timeline import TimelineService
+from delve.tts import TtsClient, VoiceService
 from delve.watches import WatchService
 
 log = logging.getLogger("delve.app")
@@ -152,6 +154,8 @@ def create_app(
         )
         manager.active_model = system.active_model
         app.state.system = system
+        app.state.tts.llama_busy = system.llama_busy
+        system.before_start = app.state.tts.before_llama_start
         machine = MachineService(
             hub,
             helper,
@@ -271,6 +275,7 @@ def create_app(
             await schedules.close()
             await ingester.close()
             await system.close()
+            await app.state.tts.close()
             await manager.close()
             await push.close()
             await hermes.aclose()
@@ -294,6 +299,11 @@ def create_app(
     app.state.stt = SpeechService(
         SttClient(settings.stt_socket), Fixes(settings.stt_fixes), max_s=settings.stt_max_s
     )
+    app.state.tts = VoiceService(
+        TtsClient(settings.tts_socket),
+        Fixes(settings.tts_say, label="tts say", logger=logging.getLogger("delve.tts")),
+        read_max=settings.tts_read_max,
+    )
     app.include_router(rest.router)
     app.include_router(devices.router)
     app.include_router(system_api.router)
@@ -310,6 +320,7 @@ def create_app(
     app.include_router(timeline_api.router)
     app.include_router(alerts_api.router)
     app.include_router(stt_api.router)
+    app.include_router(tts_api.router)
     app.include_router(ws.router)
 
     @app.get("/api/v1/health")
@@ -337,6 +348,7 @@ def create_app(
             "hermes_expected_version": settings.hermes_expected_version,
             "approval_timeout_s": settings.hermes_approval_timeout_s,
             "stt_max_s": settings.stt_max_s,
+            "tts": app.state.tts.available(),
         }
 
     return app

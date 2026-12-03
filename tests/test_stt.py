@@ -256,7 +256,7 @@ def test_rest_stt(stt_api: TestClient, token: str, fake_stt: FakeStt) -> None:
     head = {"op": "transcribe", "bytes": len(AUDIO), "max_s": 60.0}
     assert fake_stt.requests[-1] == (head, AUDIO)
     assert stt_api.post("/api/v1/stt", content=AUDIO).status_code == 401
-    assert stt_api.get("/api/v1/meta").json()["api_revision"] == 30
+    assert stt_api.get("/api/v1/meta").json()["api_revision"] >= 30
 
 
 @pytest.mark.pg

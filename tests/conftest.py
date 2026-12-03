@@ -54,6 +54,9 @@ BASE_ENV = {
     # never the machine's speech recognizer or its corrections (test_stt uses tmp_path)
     "DELVE_STT_SOCKET": "/nonexistent/delve-stt.sock",
     "DELVE_STT_FIXES": "/nonexistent/stt-fixes.conf",
+    # nor its voice (test_tts uses tmp_path)
+    "DELVE_TTS_SOCKET": "/nonexistent/delve-tts.sock",
+    "DELVE_TTS_SAY": "/nonexistent/tts-say.conf",
 }
 
 

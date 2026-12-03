@@ -1,13 +1,14 @@
 """Command line: `delve-backend [serve]`, `delve-backend pair`,
 `delve-backend token {create,list,revoke}`, `delve-backend news {import,export,rescore,split}`,
-`delve-backend helper <verb>` and `delve-backend stt [FILE]`.
+`delve-backend helper <verb>`, `delve-backend stt [FILE]` and `delve-backend tts [TEXT]`.
 
 The token commands only need the database (DELVE_DATABASE_URL), like Alembic, so they
 work without the Hermes key in the environment. `helper` talks to the privileged helper's
 socket (DELVE_HELPER_SOCKET) exactly as the server does - `sudo delve helper gpu.status`
 checks the socket, its group and the helper in one go. `stt` does the same with the
 speech recognizer (DELVE_STT_SOCKET, the corrections of DELVE_STT_FIXES):
-`sudo delve stt < question.wav`.
+`sudo delve stt < question.wav`, and `tts` with the voice (DELVE_TTS_SOCKET, the
+pronunciations of DELVE_TTS_SAY): `sudo delve tts "Jó estét!" > hello.wav`.
 """
 
 from __future__ import annotations
@@ -265,6 +266,12 @@ def build_parser() -> argparse.ArgumentParser:
     stt = sub.add_parser("stt", help="transcribe a recording (as the backend would)")
     stt.add_argument("file", nargs="?", default="-", help="the audio; - or none: stdin")
     stt.add_argument("--health", action="store_true", help="only ask whether it answers")
+    tts = sub.add_parser("tts", help="read a text aloud into a WAV on stdout (as the app would)")
+    tts.add_argument("text", nargs="?", default="-", help="the text (Markdown); - or none: stdin")
+    mode = tts.add_mutually_exclusive_group()
+    mode.add_argument("--prepare", action="store_true", help="only print the segments")
+    mode.add_argument("--raw", action="store_true", help="speak the text as given, unprepared")
+    mode.add_argument("--health", action="store_true", help="only ask whether it answers")
     return parser
 
 
@@ -366,6 +373,86 @@ async def _stt(audio: bytes | None) -> int:
     return 0
 
 
+def _tts_text(text: str) -> str | None:
+    if text == "-":
+        if sys.stdin.isatty():
+            print("tts: give the text, or pipe it in", file=sys.stderr)
+            return None
+        text = sys.stdin.read()
+    if not text.strip():
+        print("tts: the text is empty", file=sys.stderr)
+        return None
+    return text
+
+
+def _join_wavs(parts: list[bytes]) -> bytes:
+    import io
+    import wave
+
+    out = io.BytesIO()
+    with wave.open(out, "wb") as dst:
+        for i, part in enumerate(parts):
+            with wave.open(io.BytesIO(part)) as src:
+                if i == 0:
+                    dst.setparams(src.getparams())
+                dst.writeframes(src.readframes(src.getnframes()))
+    return out.getvalue()
+
+
+async def _tts(args: argparse.Namespace) -> int:
+    from delve.speech_text import prepare
+    from delve.stt import Fixes
+    from delve.tts import TtsBusy, TtsClient, TtsFailed
+
+    path = Path(os.environ.get("DELVE_TTS_SOCKET", "/run/delve-tts.sock"))
+    client = TtsClient(path)
+    if args.health:
+        try:
+            print(json.dumps(await client.health(), indent=1))
+        except Exception as exc:  # TtsUnavailable and anything unexpected, one line
+            print(f"tts not reachable at {path}: {exc}", file=sys.stderr)
+            return 2
+        return 0
+    text = _tts_text(args.text)
+    if text is None:
+        return 2
+    if args.raw:
+        segments = [" ".join(text.split())]
+    else:
+        say = Fixes(Path(os.environ.get("DELVE_TTS_SAY", "/etc/delve/tts-say.conf")))
+        plan = prepare(text, say=say.rules())
+        if args.prepare:
+            print(json.dumps({"segments": plan.segments, "cut": plan.cut}, ensure_ascii=False,
+                             indent=1))  # fmt: skip
+            return 0
+        segments = plan.segments
+    if not segments:
+        print("tts: nothing to say", file=sys.stderr)
+        return 1
+    if sys.stdout.isatty():
+        print("tts: the WAV goes to stdout - redirect it to a file", file=sys.stderr)
+        return 2
+    wavs = []
+    try:
+        for n, segment in enumerate(segments, 1):
+            speech = await client.speak(segment)
+            print(f"tts: {n}/{len(segments)} chars={len(segment)} seconds={speech.seconds:.2f} "
+                  f"ms={speech.ms}", file=sys.stderr)  # fmt: skip
+            wavs.append(speech.wav)
+    except TtsBusy as exc:
+        print(f"tts: busy: {exc}", file=sys.stderr)
+        return 1
+    except TtsFailed as exc:
+        print(f"tts: {exc.code}: {exc.message}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # TtsUnavailable and anything unexpected, one line
+        print(f"tts not reachable at {path}: {exc}", file=sys.stderr)
+        return 2
+    sys.stdout.buffer.write(_join_wavs(wavs))
+    sys.stdout.buffer.flush()
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command in (None, "serve"):
@@ -381,6 +468,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return asyncio.run(_stt(None))
         audio = _read_audio(args.file)
         return 2 if audio is None else asyncio.run(_stt(audio))
+    if args.command == "tts":
+        return asyncio.run(_tts(args))
     try:
         return _db_commands(args)
     except ProgrammingError as exc:

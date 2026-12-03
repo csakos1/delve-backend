@@ -163,10 +163,15 @@ def apply_fixes(rules: list[Rule], text: str) -> tuple[str, int]:
 
 
 class Fixes:
-    """The corrections file, read again when its size or time changes; missing: no rules."""
+    """The corrections file, read again when its size or time changes; missing: no rules.
+    The voice's pronunciations (delve.tts, `DELVE_TTS_SAY`) are read the same way."""
 
-    def __init__(self, path: Path | None) -> None:
+    def __init__(
+        self, path: Path | None, *, label: str = "stt fixes", logger: logging.Logger = log
+    ) -> None:
         self.path = path
+        self._label = label
+        self._log = logger
         self._stamp: tuple[int, int] | None = None
         self._rules: list[Rule] = []
 
@@ -180,13 +185,15 @@ class Fixes:
                 rules, problems = parse_fixes(self.path.read_text(encoding="utf-8"))
                 self._stamp, self._rules = stamp, rules
                 for p in problems:
-                    log.warning("stt fixes %s: %s (left out)", self.path, p)
-                log.info("stt fixes: %d rules from %s", len(rules), self.path)
+                    self._log.warning("%s %s: %s (left out)", self._label, self.path, p)
+                self._log.info("%s: %d rules from %s", self._label, len(rules), self.path)
         except FileNotFoundError:
             if self._stamp != (0, 0):
                 self._stamp, self._rules = (0, 0), []
         except (OSError, UnicodeDecodeError) as exc:
-            log.warning("stt fixes %s: %s (keeping %d rules)", self.path, exc, len(self._rules))
+            self._log.warning(
+                "%s %s: %s (keeping %d rules)", self._label, self.path, exc, len(self._rules)
+            )
         return self._rules
 
 

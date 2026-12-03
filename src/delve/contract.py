@@ -69,6 +69,7 @@ from delve.serialize import (
     run_out,
     step_out,
 )
+from delve.speech_text import Plan, plan_out
 from delve.stats import GpuBucket, RunRow, stats_out
 from delve.stt import Transcript, stt_out
 from delve.system import Parts, gpu_out, hermes_issues, model_out, switch_out, system_out
@@ -175,6 +176,9 @@ def shapes() -> dict[str, Any]:
         "attachment": _keys(attachment_out(att)),
         # V3a: POST /api/v1/stt
         "stt_result": _keys(stt_out(Transcript(text="t", seconds=1.0, ms=1))),
+        # V3c: POST /api/v1/tts/prepare (segments: string[], the text of POST /api/v1/tts
+        # one by one; cut: the last segment says the rest is on the screen)
+        "tts_plan": _keys(plan_out(Plan(segments=["s"], cut=False))),
         "run": _keys(run_out(run)),
         "open_run": _keys({**run_out(run), "position": 0}),
         "approval": _keys(approval_out(appr)),

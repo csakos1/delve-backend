@@ -50,6 +50,7 @@ fixtures) lives in [`delve-infra`](https://github.com/csakos1/delve-infra).
 | 26 | Alerts (C3, API 28): rules over the machine's state, the system view, the cron incidents, the runs and the push log, evaluated every minute with durations and hysteresis; a firing alert pushed once (`alert`, `notify.alerts`), again when it gets worse, removed when it is over or acknowledged (`alert_resolved`); on the timeline (`alerts`); the brief's severity from them (`GET /api/v1/alerts`, `POST /alerts/{id}/ack`, `alerts.updated`); migration 0021 | done |
 | 27 | The phone screen with a question (V2b, API 29): `chat.send`'s `context` (kind `screen`: the app, the page, the text on the screen) kept on the user message (`context`) and put into the run's input before the question, framed as content and not as instructions; migration 0022 | done |
 | 28 | Speech to text (V3a, API 30): `POST /api/v1/stt` takes a recording and answers its text through `delve-stt` on the machine (delve-infra, D-66: Parakeet on the CPU over a unix socket), with the corrections of `/etc/delve/stt-fixes.conf` applied; nothing stored, no text in the log; `delve-backend stt` | done |
+| 29 | Speech (V3c, API 31): `POST /api/v1/tts/prepare` turns an answer (Markdown) into the segments the voice reads (numbers, units, abbreviations, dates written out; code and tables as one sentence; cut after ~1500 characters), `POST /api/v1/tts` speaks one through `delve-tts` on the machine (delve-infra, D-67: OmniVoice) as WAV; `POST /stt?speak=1` warms the voice up, llama-server's start unloads it; `/meta` `tts`; `/etc/delve/tts-say.conf`; `delve-backend tts` | done |
 
 ## Development
 
@@ -159,7 +160,9 @@ the desktop agent's instead.
 | `GET` | `/api/v1/schedules/{id}/runs?before=&limit=` | API 22: the schedule's runs, newest first → `{data: [schedule_run], next_before}` (`run` + `conversation_title`; `limit` 1–50, default 20; `before` the `queued_at` a page ends at; the brief writes cards, so its list is empty); 404 `schedule_not_found` |
 | `GET` | `/api/v1/stats?range=24h\|7d\|30d` | the Observability view (below); 422 for another range |
 | `POST` | `/api/v1/attachments?kind=image\|file&filename=` | the raw bytes as the body, the type in `Content-Type` → 201 `attachment`; 413 `too_large`, 415 `unsupported_image`, 422 `empty` |
-| `POST` | `/api/v1/stt` | API 30: the recording as the raw body (WAV; FLAC, MP3, Ogg too) → `stt_result` `{text, seconds, ms}`; 413 `too_large` (4 MiB), 422 `empty`, `bad_audio`, `too_long` (`DELVE_STT_MAX_S`, 60 s), 503 `stt_unavailable`, 502 `stt_failed`; see "Speech recognition" |
+| `POST` | `/api/v1/stt` | API 30: the recording as the raw body (WAV; FLAC, MP3, Ogg too) → `stt_result` `{text, seconds, ms}`; 413 `too_large` (4 MiB), 422 `empty`, `bad_audio`, `too_long` (`DELVE_STT_MAX_S`, 60 s), 503 `stt_unavailable`, 502 `stt_failed`; `speak=1` (API 31): the answer will be read aloud, the voice starts loading; see "Speech recognition" |
+| `POST` | `/api/v1/tts/prepare` | API 31: `{text}` (an answer as written, Markdown, at most 64 KiB) → `tts_plan` `{segments, cut}`: the text of the `POST /tts` requests in order; `cut`: the last one says the rest is on the screen; 422 `empty`, 413 `too_long`; see "Speech" |
+| `POST` | `/api/v1/tts` | API 31: `{text}` (one segment, at most 400 characters) → `audio/wav` (24 kHz mono PCM16; `X-Delve-Seconds`); 422 `empty`, 413 `too_long`, 503 `tts_busy` (no room on the card, or llama-server is starting), 503 `tts_unavailable`, 502 `tts_failed` |
 | `GET` | `/api/v1/attachments/{id}` | the bytes (images `inline`, files `attachment`); 404 `attachment_not_found`, 410 `attachment_gone` |
 | `POST` | `/api/v1/attachments/{id}/copy` | a new, unsent upload with the same content ("send again") → 201 `attachment`; 410 `attachment_gone` |
 | `GET` | `/api/v1/watches` | `{data: [watch]}` (not deleted ones), by name |
@@ -204,7 +207,7 @@ the desktop agent's instead.
 | `DELETE` | `/api/v1/news/sources/{id}` | 204 |
 | `GET` | `/api/v1/news/settings` | `news_settings`: `{setup, digest_at, push, push_max}` |
 | `PATCH` | `/api/v1/news/settings` | any of them → `news_settings` |
-| `GET` | `/api/v1/meta` | no auth: `{server_version, api_revision, revision, python, …, stt_max_s}` (`stt_max_s`: the longest recording `POST /stt` takes, API 30) |
+| `GET` | `/api/v1/meta` | no auth: `{server_version, api_revision, revision, python, …, stt_max_s, tts}` (`stt_max_s`: the longest recording `POST /stt` takes, API 30; `tts`: the voice's socket is there, API 31) |
 | `WS` | `/api/v1/ws` | see below |
 
 ### WebSocket
@@ -604,6 +607,49 @@ rule, the Hungarian suffix stays.
 sudo install -m 0644 deploy/stt-fixes.example.conf /etc/delve/stt-fixes.conf
 sudo delve stt < question.wav       # as the server would: the text, "heard" if a rule changed it
 sudo delve stt --health             # the model, the threads, the version
+```
+
+### Speech
+
+*(V3c, API 31.)* The assistant's answer can be read aloud by a voice on this machine:
+`delve-tts` (delve-infra `tts/`, decision D-67: OmniVoice, the language model on the RTX
+4070 SUPER, the audio tokenizer on the CPU, a designed voice) over `DELVE_TTS_SOCKET`
+(`/run/delve-tts.sock`, root:delve 0660), one JSON line in and one line and the WAV out.
+It loads its model with the first request (3-9 s; about 1.4 GB of VRAM, 4.6 GB of RAM) and
+exits after 15 idle minutes, so the backend:
+
+- **warms it up** when a question was spoken and the app will read the answer
+  (`POST /stt?speak=1`): it loads while the run works;
+- **unloads it** before it starts llama-server (Start, a model switch, the way back after a
+  failed one), and does not ask it to speak while llama-server is starting or switching
+  (`tts_busy`) - the model presets keep their memory. Next to a large preset the voice does
+  not fit and answers `tts_busy` itself. The app then speaks with the phone's own voice.
+
+`POST /tts/prepare` turns the answer into what is said (`delve.speech_text`): Markdown
+removed (a code block or a table becomes "A kódot / A táblázatot a képernyőn látod.", a link
+its text, an image nothing; headings and list items sentences of their own), and what the
+voice reads wrong written out - measured on 2026-12-03: units and symbols after a number
+with their suffix (`5 GB-ot` → `5 gigabájtot`, `80%-os` → `80 százalékos`, `15 km/h`, `7 °C`),
+decimals (`2,5` → `kettő egész öt tized`; `2.5` too before a unit), versions with `pont`
+(`3.6`, `v0.2.1`), ordinals before a lower-case word (`a 3. kártyán` → `a harmadik
+kártyán`), dates (`december 3-án`, `dec. 5.`, `2026. 12. 03.`, `2026-12-03`), ranges
+(`5–10 GB` → `5-től 10 gigabájtig`), `kb.`, `pl.`, `stb.`, `~`, `≥`. Whole numbers, times and
+numbers with a suffix stay digits - the voice reads those right (`86`, `8-kor`, `10:30-ra`).
+The text is cut into segments of about 200 characters (the first is the first sentence
+alone, so the voice can start early), and after about 1500 (`DELVE_TTS_READ_MAX`) a last
+one says the rest is on the screen. `POST /tts` speaks one segment as it is.
+
+Words the voice still says wrong go into `DELVE_TTS_SAY` (`/etc/delve/tts-say.conf`, the
+format of the speech recognizer's corrections, a start in
+[`deploy/tts-say.example.conf`](deploy/tts-say.example.conf)), applied first, to the text
+as written; the file is read again when it changes. Nothing is stored; the log has the
+lengths and the times, never the text.
+
+```sh
+sudo delve tts --health                      # loaded or not, the card, the voice
+sudo delve tts --prepare "A 3. kártyán 2,5 GB szabad."   # the segments, nothing spoken
+sudo delve tts "Jó estét!" > hello.wav       # as the app would: prepared, spoken, joined
+sudo delve tts --raw "méter, métert" > raw.wav   # exactly as given
 ```
 
 ### Push notifications
