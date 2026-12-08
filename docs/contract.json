@@ -1,5 +1,5 @@
 {
-  "api_revision": 32,
+  "api_revision": 33,
   "rest": [
     {
       "method": "GET",
@@ -415,6 +415,11 @@
     {
       "method": "POST",
       "path": "/api/v1/tts/prepare",
+      "query": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/wake",
       "query": []
     },
     {
@@ -1300,6 +1305,10 @@
       "bytes": true,
       "keep": true,
       "packages": true
+    },
+    "wake": {
+      "token": true,
+      "url": true
     },
     "alerts": {
       "data": "alert[]",

@@ -32,6 +32,7 @@ from delve.api import stt as stt_api
 from delve.api import system as system_api
 from delve.api import timeline as timeline_api
 from delve.api import tts as tts_api
+from delve.api import wake as wake_api
 from delve.api import watches as watches_api
 from delve.attachments import AttachmentStore
 from delve.brief import BriefService
@@ -340,6 +341,7 @@ def create_app(
     app.include_router(actions_api.router)
     app.include_router(stt_api.router)
     app.include_router(tts_api.router)
+    app.include_router(wake_api.router)
     app.include_router(ws.router)
 
     @app.get("/api/v1/health")

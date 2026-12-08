@@ -8,9 +8,10 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
+from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, Field, SecretStr, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -200,6 +201,10 @@ class Settings(BaseSettings):
     boot_report_wait_s: Annotated[float, Field(ge=0, le=3600)] = Field(
         default=180.0, validation_alias=_env("DELVE_BOOT_REPORT_WAIT_S")
     )
+    # W1: the device that wakes this machine (delve-infra D-69), handed to the app by
+    # GET /api/v1/wake: its tailnet URL (https://<name>) and bearer token. Unset: no Wake.
+    wake_url: str | None = Field(default=None, validation_alias=_env("DELVE_WAKE_URL"))
+    wake_token: SecretStr | None = Field(default=None, validation_alias=_env("DELVE_WAKE_TOKEN"))
     # W2: watchers - agent.cron.list reconciliation, the judge's llama call, retention
     watch_reconcile_s: Annotated[float, Field(ge=0, le=86_400)] = Field(
         default=300.0, validation_alias=_env("DELVE_WATCH_RECONCILE_S")
@@ -262,6 +267,40 @@ class Settings(BaseSettings):
         if not v.startswith(("http://", "https://")):
             raise ValueError("must be an http(s) URL")
         return v.rstrip("/")
+
+    @field_validator("wake_url")
+    @classmethod
+    def _wake_url(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        u = urlsplit(v.strip())
+        if (
+            u.scheme != "https"
+            or not u.hostname
+            or u.path not in ("", "/")
+            or u.query
+            or u.fragment
+            or u.username
+            or u.password
+        ):
+            raise ValueError("must be https://<host>[:port] of the waking device")
+        return f"https://{u.netloc}"
+
+    @field_validator("wake_token")
+    @classmethod
+    def _wake_token(cls, v: SecretStr | None) -> SecretStr | None:
+        if v is None or not v.get_secret_value().strip():
+            return None
+        token = v.get_secret_value().strip()
+        if len(token) < 32 or any(ch.isspace() or not ch.isprintable() for ch in token):
+            raise ValueError("must be the waking device's token (32 characters or more)")
+        return SecretStr(token)
+
+    @model_validator(mode="after")
+    def _wake_both(self) -> Self:
+        if (self.wake_url is None) != (self.wake_token is None):
+            raise ValueError("DELVE_WAKE_URL and DELVE_WAKE_TOKEN go together")
+        return self
 
     @field_validator("database_url")
     @classmethod

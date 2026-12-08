@@ -18,6 +18,7 @@ from typing import Any
 from delve import API_REVISION, protocol
 from delve.actions import action_entry, action_out, boot_report_entry, last_out
 from delve.alerts import alert_out, firing_entry
+from delve.api.wake import wake_out
 from delve.attachments import attachment_out
 from delve.brief import brief_payload
 from delve.db.models import (
@@ -310,6 +311,10 @@ def shapes() -> dict[str, Any]:
         **_machine_shapes(),
         **_timeline_shapes(),
         **_action_shapes(),
+        # W1 (API 33): GET /api/v1/wake -> the device that wakes this machine (delve-infra
+        # D-69): url (https://<its tailnet name>) and its bearer token, for the app to keep
+        # and use when the machine does not answer; 404 not_configured without one
+        "wake": _keys(wake_out("https://w.example", "t")),
         **_alert_shapes(),
         "stats_gpu": {
             **_keys({"index": 0, "name": "n"}),

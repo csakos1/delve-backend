@@ -52,6 +52,7 @@ fixtures) lives in [`delve-infra`](https://github.com/csakos1/delve-infra).
 | 28 | Speech to text (V3a, API 30): `POST /api/v1/stt` takes a recording and answers its text through `delve-stt` on the machine (delve-infra, D-66: Parakeet on the CPU over a unix socket), with the corrections of `/etc/delve/stt-fixes.conf` applied; nothing stored, no text in the log; `delve-backend stt` | done |
 | 29 | Speech (V3c, API 31): `POST /api/v1/tts/prepare` turns an answer (Markdown) into the segments the voice reads (numbers, units, abbreviations, dates written out; code and tables as one sentence; cut after ~1500 characters), `POST /api/v1/tts` speaks one through `delve-tts` on the machine (delve-infra, D-67: OmniVoice) as WAV; `POST /stt?speak=1` warms the voice up, llama-server's start unloads it; `/meta` `tts`; `/etc/delve/tts-say.conf`; `delve-backend tts` | done |
 | 30 | Quick actions and the report after a boot (C4, API 32): `GET /api/v1/actions`, `POST /api/v1/actions/{name}` - Hermes restart, SMART now, the package cache cleanup with its dry run, the update check and the water level now, the reboot (`force` ends an active run, the queue waits; refused while pacman runs) - through the helper's fixed verbs (delve-infra D-68), each one a timeline row (`action`); after a boot a `boot_report` row and the push `system` `boot`; the CPU's temperature in `/system`; `must` in the News sections | done |
+| 31 | Waking the machine (W1, API 33): `GET /api/v1/wake` hands the app the waking device's tailnet address and token (`DELVE_WAKE_URL`, `DELVE_WAKE_TOKEN`; delve-infra D-69), for when the machine and the backend are off | done |
 
 ## Development
 
@@ -189,6 +190,7 @@ the desktop agent's instead.
 | `GET` | `/api/v1/actions` | `actions`: the quick actions in a fixed order (`hermes_restart`, `smart_refresh`, `pacman_cache`, `updates_check`, `water_level`, `reboot`) with `running` and `last` (null until done once), `runs` `{active, queued}` and `jobs` (the terminal commands running) - what the restart and the reboot would end; see "Quick actions" (API 32) |
 | `GET` | `/api/v1/actions/{name}` | `action_one`: one, with `preview` (`pacman_cache`: the dry run's `packages`, `bytes`, `keep`, `busy`; null for the others and when the helper cannot say); 404 `action_not_found` |
 | `POST` | `/api/v1/actions/{name}` | `{force?}` → `action` with its new `last`; 409 `run_active` (hermes_restart, reboot without `force`), `busy` (pacman runs), `in_progress`, `job_missing`, `not_installed`; 501 `not_supported` (an older helper), 503 `helper_unavailable`, 502 `helper_failed` |
+| `GET` | `/api/v1/wake` | `wake` `{url, token}`: the device that wakes this machine (delve-infra D-69), for the app to keep; `Cache-Control: no-store`; 404 `not_configured`; see "Waking the machine" (API 33) |
 | `GET` | `/api/v1/alerts` | `alerts`: the alerts firing now (alerts before warnings, the newest first; acknowledged ones with `acked_at`), `firing`, `unacked`, `severity` (`ok`, `warn`, `alert`); see "Alerts" |
 | `GET` | `/api/v1/alerts/{id}` | `alert`, firing or resolved; 404 `alert_not_found` |
 | `POST` | `/api/v1/alerts/{id}/ack` | acknowledge a firing alert → `alert` (`acked_at`, `acked_by`: the device's name); a resolved or already acknowledged one comes back as it is; 404 `alert_not_found` |
@@ -889,6 +891,19 @@ then, and the device that asked for the reboot if one did in the ten minutes bef
 and pushes it (`system`, `event` `boot`, to devices with `notify.system`). Once per boot
 (`system_state['boot_report']`), and only for a boot at most 15 minutes old when the
 backend starts: later it is the backend restarting, not the machine.
+
+### Waking the machine
+
+*(W1, API 33.)* When the machine is off, so is the backend - it cannot wake the machine it
+runs on. Another device of the same LAN does (delve-infra D-69: `delve-wake` on a
+Raspberry Pi, behind its own `tailscale serve`, with its own bearer token). The backend
+only hands the app that device's address and token while the machine is up:
+`DELVE_WAKE_URL` (`https://<the device's tailnet name>`, nothing after the host) and
+`DELVE_WAKE_TOKEN` (the token in the device's `/etc/delve-wake/wake.env`, 32 characters or
+more) - both or neither; a wrong value stops the service at start. `GET /api/v1/wake`
+answers app devices with `{url, token}` (`Cache-Control: no-store`), or 404
+`not_configured` - the app then forgets what it kept. The app asks the device itself
+(`POST <url>/api/v1/wake`) when the machine no longer answers.
 
 ### Alerts
 
