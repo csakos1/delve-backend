@@ -14,7 +14,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from delve import API_REVISION, REVISION, __version__
+from delve.actions import ActionService, BootReport
 from delve.alerts import AlertService, Thresholds
+from delve.api import actions as actions_api
 from delve.api import alerts as alerts_api
 from delve.api import attachments as attachments_api
 from delve.api import devices, rest, ws
@@ -238,6 +240,19 @@ def create_app(
         if settings.alerts_eval_s > 0:
             brief.alerts = alerts
 
+        async def running_jobs() -> int:
+            return len((await jobs.view())["data"])
+
+        app.state.actions = ActionService(
+            sessionmaker, hub, helper, manager, hermes, machine=machine, jobs=running_jobs,
+            write=timeline.write,
+        )  # fmt: skip
+        boot_report = BootReport(
+            sessionmaker, helper, llama, hermes,
+            llama_wanted=lambda: system.intent != "stopped", write=timeline.write,
+            notify=push.boot, wait_s=settings.boot_report_wait_s,
+        )  # fmt: skip
+
         async def side_work() -> bool:
             """Between runs: a watcher's verdict first (it may be a hit), then News."""
             return await watches.judge_one() or await news.work()
@@ -256,6 +271,7 @@ def create_app(
             await machine.start()
             await timeline.start()
             await alerts.start()
+            await boot_report.start()
         log.info(
             "startup",
             extra={"version": __version__, "bind": settings.bind, "push": push.fcm is not None},
@@ -264,6 +280,8 @@ def create_app(
             yield
         finally:
             app.state.mirror.close()  # first: a waiting poll of the agent ends here
+            await boot_report.close()
+            await app.state.actions.close()
             await alerts.close()
             await timeline.close()
             await machine.close()
@@ -319,6 +337,7 @@ def create_app(
     app.include_router(machine_api.router)
     app.include_router(timeline_api.router)
     app.include_router(alerts_api.router)
+    app.include_router(actions_api.router)
     app.include_router(stt_api.router)
     app.include_router(tts_api.router)
     app.include_router(ws.router)

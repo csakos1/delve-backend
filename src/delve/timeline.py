@@ -17,6 +17,9 @@ One row per thing that happened, written when it is noticed:
     alert_firing, alert_resolved
                          an alert fired (again, when it got worse) or is over (C3,
                          `delve.alerts`; written there)
+    action               an app asked for one of the quick actions, and who (C4,
+                         `delve.actions`; written there)
+    boot_report          how the machine came up after a boot (C4, `delve.actions`)
 
 Every row has a category (`system`, `llama`, `runs`, `packages`, `incidents`, `alerts`),
 a severity (`info`, `warn`, `alert`), a title and a subtitle written here in English - an
@@ -75,6 +78,8 @@ KINDS = {
     "incident_closed": "incidents",
     "alert_firing": "alerts",
     "alert_resolved": "alerts",
+    "action": "system",
+    "boot_report": "system",
 }
 SCOPE_NAMES = {"system": "System", "operator": "Desktop user", "agent": "Agent"}
 PACKAGE_ACTIONS = ("upgraded", "installed", "removed", "reinstalled", "downgraded")

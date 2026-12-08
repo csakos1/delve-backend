@@ -196,6 +196,10 @@ class Settings(BaseSettings):
     hermes_unit: str = Field(
         default="hermes-gateway.service", validation_alias=_env("DELVE_HERMES_UNIT")
     )
+    # C4: after a boot, how long the report waits for llama-server and Hermes (0: no report)
+    boot_report_wait_s: Annotated[float, Field(ge=0, le=3600)] = Field(
+        default=180.0, validation_alias=_env("DELVE_BOOT_REPORT_WAIT_S")
+    )
     # W2: watchers - agent.cron.list reconciliation, the judge's llama call, retention
     watch_reconcile_s: Annotated[float, Field(ge=0, le=86_400)] = Field(
         default=300.0, validation_alias=_env("DELVE_WATCH_RECONCILE_S")

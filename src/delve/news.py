@@ -100,6 +100,7 @@ DUP_MIN_CHARS = 12  # a shorter folded title ("live", "update") never makes a du
 MAX_RELEASES = 30  # per source and day
 DIGEST_TOP = 4
 SHOW_MIN_SCORE = 5  # the app shows a story from this score on (N2): the block, the sections
+MUST_READ_SCORE = 9  # a must-read (the inbox's, the push's): `must` of a section (C4)
 SECTION_TOP = 3  # the News page's All view: the best of each topic (N2)
 DIGEST_WINDOW = timedelta(hours=24)
 BATCH_KEEP = timedelta(days=10)  # the collector removes its files after 3
@@ -1841,7 +1842,8 @@ class NewsService:
     async def sections(self) -> list[dict[str, Any]]:
         """The News page's All view (N2): each enabled topic in its order with its stories
         scored `SHOW_MIN_SCORE` or more - `count` of the last day, `week` of the last 7 days,
-        `new` the unread ones of the last day - and the best `SECTION_TOP` of the last day
+        `new` the unread ones of the last day, `must` the must-reads of the last day (C4,
+        API 32) - and the best `SECTION_TOP` of the last day
         (read ones too: the section does not shift while it is read)."""
         now = self._clock()
         since = now - DIGEST_WINDOW
@@ -1860,7 +1862,7 @@ class NewsService:
                 ).scalars()
             )
             counts = {
-                row[0]: (int(row[1]), int(row[2]), int(row[3]))
+                row[0]: (int(row[1]), int(row[2]), int(row[3]), int(row[4]))
                 for row in (
                     await s.execute(
                         select(
@@ -1869,6 +1871,9 @@ class NewsService:
                             func.count(),
                             func.count().filter(
                                 NewsItem.seen_at >= since, NewsItem.read_at.is_(None)
+                            ),
+                            func.count().filter(
+                                NewsItem.seen_at >= since, NewsItem.score >= MUST_READ_SCORE
                             ),
                         )
                         .select_from(NewsItem)
@@ -1907,10 +1912,10 @@ class NewsService:
             by_topic.setdefault(d["topic"], []).append(d)
         out_sections = []
         for t in topics:
-            day, week, new = counts.get(t.id, (0, 0, 0))
+            day, week, new, must = counts.get(t.id, (0, 0, 0, 0))
             out_sections.append(
                 {"topic": t.id, "name": t.name, "count": day, "week": week, "new": new,
-                 "top": by_topic.get(t.id, [])}
+                 "must": must, "top": by_topic.get(t.id, [])}
             )  # fmt: skip
         return out_sections
 

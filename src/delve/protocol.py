@@ -27,7 +27,7 @@ _CARD = frozenset(
 )
 
 # B3: the system view, also the body of GET /api/v1/system (nested keys in the contract)
-_SYSTEM = frozenset({"checked_at", "helper", "hermes", "llama", "queue", "gpus"})
+_SYSTEM = frozenset({"checked_at", "helper", "hermes", "llama", "queue", "gpus", "cpu"})
 
 # B4: a schedule, also the items of GET /api/v1/schedules
 _SCHEDULE = frozenset(
@@ -99,6 +99,9 @@ SERVER_EVENTS: Mapping[str, frozenset[str]] = {
     # C3 (API 28): the firing alerts changed (the app re-reads GET /api/v1/alerts;
     # severity: the worst firing one - ok | warn | alert)
     "alerts.updated": frozenset({"firing", "unacked", "severity", "updated_at"}),
+    # C4 (API 32): one quick action started, ended or changed its last row (the app
+    # re-reads GET /api/v1/actions; name: the action)
+    "actions.updated": frozenset({"name", "updated_at"}),
     "error": frozenset({"code", "message", "ref_id"}),
 }
 

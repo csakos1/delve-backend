@@ -58,6 +58,11 @@ HELPER_VERBS = (
     "journal.tail",
     "disk.status",
     "pacman.log",
+    "hermes.restart",
+    "smart.refresh",
+    "pacman.cache_status",
+    "pacman.cache_clean",
+    "host.reboot",
 )
 ARG_VERBS = ("agent.cron.pause", "agent.cron.resume", "agent.cron.run", "llama.select",
              "journal.tail", "pacman.log")  # fmt: skip
@@ -306,13 +311,19 @@ def _db_name() -> str:
 
 
 async def _helper(verb: str, arg: str | None = None) -> int:
+    from delve.actions import CACHE_TIMEOUT_S
     from delve.brief import INCIDENTS_TIMEOUT_S
     from delve.system import CONTROL_TIMEOUT_S, STATUS_TIMEOUT_S, HelperClient, HelperFailed
     from delve.watches import CRON_TIMEOUT_S
 
     path = Path(os.environ.get("DELVE_HELPER_SOCKET", "/run/delve-helper.sock"))
     timeout = CONTROL_TIMEOUT_S if verb in ("llama.start", "llama.stop") else STATUS_TIMEOUT_S
-    if verb in ("agent.incidents", "units.status", "journal.errors", "journal.tail", "pacman.log"):
+    if verb in ("hermes.restart", "smart.refresh", "host.reboot"):
+        timeout = CONTROL_TIMEOUT_S
+    elif verb == "pacman.cache_clean":
+        timeout = CACHE_TIMEOUT_S
+    elif verb in ("agent.incidents", "units.status", "journal.errors", "journal.tail",
+                  "pacman.log"):  # fmt: skip
         timeout = INCIDENTS_TIMEOUT_S
     elif verb.startswith("agent.cron."):
         timeout = CRON_TIMEOUT_S

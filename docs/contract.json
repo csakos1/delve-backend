@@ -1,6 +1,21 @@
 {
-  "api_revision": 31,
+  "api_revision": 32,
   "rest": [
+    {
+      "method": "GET",
+      "path": "/api/v1/actions",
+      "query": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/actions/{name}",
+      "query": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/actions/{name}",
+      "query": []
+    },
     {
       "method": "GET",
       "path": "/api/v1/alerts",
@@ -572,6 +587,9 @@
     },
     "system": {
       "checked_at": true,
+      "cpu": {
+        "temp_c": true
+      },
       "gpus": "gpu[]|null",
       "helper": {
         "error": true,
@@ -917,6 +935,7 @@
     },
     "news_section": {
       "count": true,
+      "must": true,
       "name": true,
       "new": true,
       "topic": true,
@@ -1232,6 +1251,56 @@
       "state": true,
       "type": true
     },
+    "timeline_action": {
+      "action": true,
+      "by": true,
+      "error": true,
+      "result": true
+    },
+    "timeline_boot_report": {
+      "asked_at": true,
+      "asked_by": true,
+      "boot_id": true,
+      "booted_at": true,
+      "failed": "string[]",
+      "hermes_s": true,
+      "llama_s": true,
+      "llama_wanted": true,
+      "waited_s": true
+    },
+    "actions": {
+      "data": "action[]",
+      "runs": {
+        "active": true,
+        "queued": true
+      },
+      "jobs": true,
+      "updated_at": true
+    },
+    "action": {
+      "last": "action_last|null",
+      "name": true,
+      "running": true
+    },
+    "action_last": {
+      "at": true,
+      "by": true,
+      "detail": "object",
+      "error": true,
+      "result": true
+    },
+    "action_one": {
+      "last": "action_last|null",
+      "name": true,
+      "running": true,
+      "preview": "action_preview|null"
+    },
+    "action_preview": {
+      "busy": true,
+      "bytes": true,
+      "keep": true,
+      "packages": true
+    },
     "alerts": {
       "data": "alert[]",
       "firing": true,
@@ -1329,6 +1398,10 @@
       }
     },
     "server_events": {
+      "actions.updated": [
+        "name",
+        "updated_at"
+      ],
       "alerts.updated": [
         "firing",
         "severity",
@@ -1519,6 +1592,7 @@
       ],
       "system.updated": [
         "checked_at",
+        "cpu",
         "gpus",
         "helper",
         "hermes",

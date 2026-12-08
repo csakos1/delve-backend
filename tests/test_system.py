@@ -301,7 +301,7 @@ async def test_snapshot_running(sysenv: Sys) -> None:
     assert (llama["slots"], llama["slots_busy"], llama["gen_tps"]) == (1, 0, 21.4)
     assert snap["queue"] == {"active": 0, "queued": 0} and len(snap["gpus"]) == 2
     assert sorted(sysenv.helper.calls) == [
-        "gpu.status", "hermes.status", "llama.models", "llama.status",
+        "gpu.status", "hermes.status", "host.status", "llama.models", "llama.status",
     ]  # fmt: skip
 
 
@@ -310,9 +310,9 @@ async def test_snapshot_cache(sysenv: Sys) -> None:
     sysenv.svc._cache_s = 60.0
     a = await sysenv.svc.snapshot()
     b = await sysenv.svc.snapshot()
-    assert a is b and len(sysenv.helper.calls) == 4
+    assert a is b and len(sysenv.helper.calls) == 5
     await sysenv.svc.snapshot(fresh=True)  # the preset listing is kept for half a minute
-    assert len(sysenv.helper.calls) == 7
+    assert len(sysenv.helper.calls) == 9
 
 
 @pg
@@ -762,7 +762,7 @@ async def test_switch_loads_another_preset(sysenv: Sys) -> None:
     ]  # fmt: skip
     # then the snapshot's reads, in any order (the listing is read again: it changed)
     assert sorted(helper.calls[5:]) == [
-        "gpu.status", "hermes.status", "llama.models", "llama.status",
+        "gpu.status", "hermes.status", "host.status", "llama.models", "llama.status",
     ]  # fmt: skip
     sw = snap["llama"]["switch"]
     assert (sw["state"], sw["from"], sw["to"], sw["by"]) == ("switching", MAIN, "test-64k", "pixel")

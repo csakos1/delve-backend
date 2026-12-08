@@ -511,6 +511,8 @@ async def test_the_sections_and_the_score_floor(env_: Env) -> None:
         ("tech", 2, 2, 2, [t[key(7)].id, t[key(8)].id]),
     ]
     assert sec[0]["top"][0]["read"] is True and sec[0]["name"] == "Orienteering"
+    # the must-reads of the last day (C4): 2 (9, read too); not 3 (9, 30 hours ago)
+    assert [x["must"] for x in sec] == [1, 0]
     page, _ = await env_.svc.items(topic="orienteering", min_score=5)
     assert [d["id"] for d in page] == [t[key(n)].id for n in (4, 3, 2, 1)]  # newest first
     assert len((await env_.svc.items(topic="orienteering"))[0]) == 6

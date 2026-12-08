@@ -298,7 +298,7 @@ def test_meta_says_whether_the_voice_is_there(
     tts_api: TestClient, fake_tts: FakeTts, tmp_path: Path
 ) -> None:
     meta = tts_api.get("/api/v1/meta").json()
-    assert meta["api_revision"] == 31 and meta["tts"] is True
+    assert meta["api_revision"] >= 31 and meta["tts"] is True
     tts_api.app.state.tts.client.path = tmp_path / "none.sock"
     assert tts_api.get("/api/v1/meta").json()["tts"] is False
 

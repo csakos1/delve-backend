@@ -543,6 +543,14 @@ class MachineService:
             await self.refresh(force=fresh)
         return self.view()
 
+    async def reread(self, name: str) -> dict[str, Any]:
+        """One part read now (`units`, `disks`, `errors`), said if the picture changed;
+        the view (C4: the disks after a SMART check)."""
+        async with self._lock:
+            await self._read(self._parts[name])
+        self._announce()
+        return self.view()
+
     async def errors(self, *, fresh: bool = False) -> dict[str, Any]:
         part = self._parts["errors"]
         if fresh or part.at is None:

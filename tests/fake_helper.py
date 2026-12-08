@@ -55,6 +55,11 @@ class FakeHelper:
         self.transactions: list[dict[str, Any]] = copy.deepcopy(
             self.responses["pacman.log/ok"]["transactions"]
         )
+        # C4: the actions; `host` is host.status (tests change it in place)
+        self.host: dict[str, Any] = copy.deepcopy(self.responses["host.status/ok"])
+        self.cache: dict[str, Any] = {"packages": 143, "bytes": 2265595166, "keep": 2}
+        self.pacman_busy = False
+        self.reboots = 0
         self._server: socketserver.ThreadingUnixStreamServer | None = None
 
     def answer(self, verb: str, arg: str | None = None) -> dict[str, Any]:
@@ -104,7 +109,24 @@ class FakeHelper:
         elif verb == "gpu.status":
             data = self.responses[f"gpu.status/{self.state}"]
         elif verb == "host.status":
-            data = self.responses["host.status/ok"]
+            data = copy.deepcopy(self.host)
+        elif verb == "hermes.restart":
+            data = self.responses["hermes.status/running"]
+        elif verb == "smart.refresh":
+            before = self.disks.get("smart_at")
+            # the summary is written at once here: the next disk.status has a newer one
+            self.disks["smart_at"] = (before or 1_796_000_000) + 600
+            data = {"started": True, "smart_at": before}
+        elif verb == "pacman.cache_status":
+            data = {**self.cache, "busy": self.pacman_busy}
+        elif verb in ("pacman.cache_clean", "host.reboot") and self.pacman_busy:
+            return {"ok": False, "error": "busy", "message": "pacman is running"}
+        elif verb == "pacman.cache_clean":
+            data = {"removed": self.cache["packages"], "bytes": self.cache["bytes"], "left": 0}
+            self.cache.update(packages=0, bytes=0)
+        elif verb == "host.reboot":
+            self.reboots += 1
+            data = {"in_s": 10 if self.reboots == 1 else None, "already": self.reboots > 1}
         elif verb == "agent.incidents":
             data = self.responses[f"agent.incidents/{self.incidents}"]
         elif verb == "pacman.log":

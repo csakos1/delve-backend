@@ -264,6 +264,7 @@ class Parts:
     gpus: list[dict[str, Any]] | None = None
     presets: dict[str, Any] | None = None  # the helper's llama.models, None: not known
     switch: dict[str, Any] | None = None
+    cpu_temp: float | None = None  # C4: the helper's host.status (hwmon), None: not known
 
 
 def system_out(p: Parts) -> dict[str, Any]:
@@ -322,6 +323,8 @@ def system_out(p: Parts) -> dict[str, Any]:
         },
         "queue": {"active": p.active_runs, "queued": p.queued_runs},
         "gpus": [gpu_out(g) for g in p.gpus] if p.gpus is not None else None,
+        # C4 (API 32): the CPU's temperature from hwmon; null without a known sensor
+        "cpu": {"temp_c": p.cpu_temp},
     }
 
 
@@ -576,15 +579,19 @@ class SystemService:
                 p.hermes_detail = None
 
         async def helper_part() -> None:
-            llama_unit, hermes_unit, gpus, presets = await asyncio.gather(
+            llama_unit, hermes_unit, gpus, presets, host = await asyncio.gather(
                 self._helper_call("llama.status", errors, 0),
                 self._helper_call("hermes.status", errors, 1),
                 self._helper_call("gpu.status", errors, 2),
                 self._listing(),
+                self._helper_call("host.status", errors, 3),
             )
             p.llama_unit, p.hermes_unit, p.presets = llama_unit, hermes_unit, presets
             if isinstance(gpus, dict) and isinstance(gpus.get("gpus"), list):
                 p.gpus = [g for g in gpus["gpus"] if isinstance(g, dict)]
+            temp = host.get("cpu_temp_c") if isinstance(host, dict) else None
+            if isinstance(temp, int | float) and not isinstance(temp, bool):
+                p.cpu_temp = float(temp)
 
         await asyncio.gather(llama_part(), hermes_part(), helper_part(), self._db_part(p))
         p.known_slots = self._known_slots

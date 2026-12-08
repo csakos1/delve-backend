@@ -51,6 +51,8 @@ BASE_ENV = {
     "DELVE_TIMELINE_POLL_S": "0",
     # no alert evaluation beside the other tests; test_alerts drives it
     "DELVE_ALERTS_EVAL_S": "0",
+    # no report after a boot beside the other tests; test_actions drives it
+    "DELVE_BOOT_REPORT_WAIT_S": "0",
     # never the machine's speech recognizer or its corrections (test_stt uses tmp_path)
     "DELVE_STT_SOCKET": "/nonexistent/delve-stt.sock",
     "DELVE_STT_FIXES": "/nonexistent/stt-fixes.conf",

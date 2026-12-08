@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from delve import API_REVISION, protocol
+from delve.actions import action_entry, action_out, boot_report_entry, last_out
 from delve.alerts import alert_out, firing_entry
 from delve.attachments import attachment_out
 from delve.brief import brief_payload
@@ -256,9 +257,10 @@ def shapes() -> dict[str, Any]:
         "news_other": _keys(news_other_out(nitem)),
         # N2 (API 17): GET /api/v1/news/sections -> {data: [news_section]}: of the topic's
         # stories scored 5 or more count = last day, week = last 7 days (API 18), new =
-        # unread of the last day (API 18); top = the best 3 of the last day
+        # unread of the last day (API 18), must = scored 9 of the last day (API 32); top =
+        # the best 3 of the last day
         "news_section": {
-            **_keys({"topic": "t", "name": "n", "count": 0, "week": 0, "new": 0}),
+            **_keys({"topic": "t", "name": "n", "count": 0, "week": 0, "new": 0, "must": 0}),
             "top": "news_item[]",
         },
         # N1: GET /api/v1/news (state: empty|ok)
@@ -307,6 +309,7 @@ def shapes() -> dict[str, Any]:
         "jobs_settings": _keys(jobs_settings_out(None)),
         **_machine_shapes(),
         **_timeline_shapes(),
+        **_action_shapes(),
         **_alert_shapes(),
         "stats_gpu": {
             **_keys({"index": 0, "name": "n"}),
@@ -386,7 +389,8 @@ def _timeline_shapes() -> dict[str, Any]:
     | llama_start | llama_switch | llama_switch_failed -> timeline_llama; run_failed ->
     timeline_run; schedule_missed -> timeline_schedule; packages -> timeline_packages
     (`packages` only in the single row); incident_opened | incident_closed ->
-    timeline_incident; alert_firing | alert_resolved (API 28) -> timeline_alert. A kind an
+    timeline_incident; alert_firing | alert_resolved (API 28) -> timeline_alert; action
+    (API 32) -> timeline_action; boot_report (API 32) -> timeline_boot_report. A kind an
     app does not know is shown by its title."""
 
     def detail(entry: Entry | None) -> Any:
@@ -422,6 +426,51 @@ def _timeline_shapes() -> dict[str, Any]:
         "timeline_package": _keys({"action": "a", "name": "n", "old": None, "new": None}),
         # state: detected | alerted | resolved | closed
         "timeline_incident": detail(incident_entry(_T, {"id": "i"}, "detected")),
+        # C4 (API 32): action: one of action.name; by: the device; result: ok | started |
+        # failed; error: null unless failed; then the action's own fields as in
+        # action_last.detail (pacman_cache: removed, bytes, left; reboot: in_s, already,
+        # boot_id, stopped_run; hermes_restart: stopped_run; updates_check, water_level: job)
+        "timeline_action": detail(action_entry("hermes_restart", _T, "d", "ok")),
+        # C4 (API 32): llama_s, hermes_s: seconds from the boot until the backend saw each
+        # answer (null: not within waited_s); llama_wanted: false when it was stopped on
+        # purpose; failed: the units failed when it looked; asked_by, asked_at: the device
+        # that asked for the reboot and when (null for a boot nobody asked for here)
+        "timeline_boot_report": {
+            **detail(
+                boot_report_entry(
+                    _T, "b", _T, llama_s=1.0, llama_wanted=True, hermes_s=1.0, failed=[]
+                )
+            ),
+            "failed": "string[]",
+        },
+    }
+
+
+def _action_shapes() -> dict[str, Any]:
+    """C4 (API 32). GET /api/v1/actions -> actions: every quick action in a fixed order
+    (name: hermes_restart | smart_refresh | pacman_cache | updates_check | water_level |
+    reboot), runs: the active and queued runs (what hermes_restart and reboot end), jobs:
+    the terminal commands running now (what reboot ends). GET /api/v1/actions/{name} ->
+    action_one (preview: pacman_cache's dry run, else null; null too when the helper could
+    not say). POST /api/v1/actions/{name} {force?} -> action. running: one is under way;
+    last: null until it was done once."""
+    last = {**_keys(last_out(_T, "d", "ok")), "detail": "object"}
+    action = {**_keys(action_out("n", None, running=False)), "last": "action_last|null"}
+    return {
+        "actions": {
+            "data": "action[]",
+            "runs": {"active": True, "queued": True},
+            "jobs": True,
+            "updated_at": True,
+        },
+        "action": action,
+        # result: ok | started (a cron job runs on; SMART until its summary is new) |
+        # failed; error: the helper's message when failed; by: the device
+        "action_last": last,
+        "action_one": {**action, "preview": "action_preview|null"},
+        # pacman_cache: what paccache -rk2 would remove now; keep: versions kept per
+        # package; busy: pacman runs (the cleanup would be refused)
+        "action_preview": _keys({"packages": 0, "bytes": 0, "keep": 2, "busy": False}),
     }
 
 

@@ -34,6 +34,11 @@ Kinds (every value is a string, as FCM requires):
   (tmux; empty outside it), `terminal, tty, cwd, note` (the command's last progress note),
   `ended_at`. To devices with `notify.terminal`, **phones only**: never on a socket (the
   desktop app is where the command ran).
+* `system` - a model switch that did not work (M): `event` (`switch_failed`,
+  `switch_down`), `to, back, at`; or how the machine came up after a boot (C4, API 32):
+  `event` `boot`, `title, body` (written here, English, as the timeline row's), `severity`
+  (`info`/`warn`), `event_id` (the timeline row; empty when unknown), `at`. To devices
+  with `notify.system`.
 * `alert` (C3, API 28) - an alert fired, or a warning became an alert (`delve.alerts`):
   `id, rule, key, severity` (`warn`/`alert`), `change` (`fired`/`escalated`), `target`
   (`machine`/`system`/`timeline`/`settings`: where the app opens), `title, subtitle,
@@ -492,6 +497,15 @@ class PushService:
             ref = json.dumps({"state": state, "to": to, "back": back, "at": at})
             self._queue.put_nowait(_Job("system", ref))
 
+    def boot(self, *, title: str, body: str | None, severity: str, event_id: int | None,
+             at: str) -> None:  # fmt: skip
+        """How the machine came up after a boot (C4); called by the BootReport once per
+        boot, the timeline row already written."""
+        if self.enabled:
+            ref = json.dumps({"event": "boot", "title": title, "body": body,
+                              "severity": severity, "event_id": event_id, "at": at})  # fmt: skip
+            self._queue.put_nowait(_Job("system", ref))
+
     def terminal(self, job: Mapping[str, Any]) -> None:
         """A command in a terminal ended (T6); called by the JobsService. The command's
         text travels in the queue only: nothing of it is stored or logged."""
@@ -709,6 +723,21 @@ class PushService:
 
     async def _system(self, ref: str) -> None:
         d = json.loads(ref)
+        if d.get("event") == "boot":
+            boot = {
+                "kind": "system",
+                "event": "boot",
+                "title": clip(d.get("title"), 120),
+                "body": clip(d.get("body"), 240),
+                "severity": str(d.get("severity") or "info"),
+                "event_id": "" if d.get("event_id") is None else str(d["event_id"]),
+                "at": str(d.get("at") or ""),
+            }
+            await self._send(
+                "system", "system", f"boot:{boot['at']}", boot, high=True, ttl_s=SYSTEM_TTL_S,
+                collapse_key="boot",
+            )  # fmt: skip
+            return
         data = {
             "kind": "system",
             "event": f"switch_{d['state']}",
