@@ -54,16 +54,18 @@ class Slot:
 _GGUF_NAME = re.compile(
     r"^(?P<name>.+?)-(?:UD-)?(?P<quant>(?:I?Q\d\w*|BF16|F16|F32))$", re.IGNORECASE
 )
+_GGUF_SPLIT = re.compile(r"-\d{5}-of-\d{5}$")  # a split model's first file: `…-00001-of-00002`
 
 
 def model_label(path: str, ftype: str | None = None) -> tuple[str, str | None]:
-    """`…/Qwen3.8-27B-UD-IQ4_XS.gguf` -> ("Qwen3.8-27B", "IQ4_XS").
+    """`…/Qwen3.8-27B-UD-IQ4_XS.gguf` -> ("Qwen3.8-27B", "IQ4_XS"); a split model's
+    `…-UD-Q6_K_XL-00001-of-00002.gguf` -> (…, "Q6_K_XL").
 
     Only the file name leaves the backend, never the path (it names the operator's home).
     """
     stem = PurePosixPath(path).name
     if stem.lower().endswith(".gguf"):
-        stem = stem[: -len(".gguf")]
+        stem = _GGUF_SPLIT.sub("", stem[: -len(".gguf")])
     m = _GGUF_NAME.match(stem)
     if m:
         return m["name"], m["quant"].upper()

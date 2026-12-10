@@ -61,6 +61,17 @@ PROPS = Props.parse(load_json("system/llama-props.json"))
         ("/home/operator/models/Qwen3.8-27B-UD-IQ4_XS.gguf", None, ("Qwen3.8-27B", "IQ4_XS")),
         ("/m/Llama-3.1-8B-Instruct-Q4_K_M.gguf", None, ("Llama-3.1-8B-Instruct", "Q4_K_M")),
         ("/m/gemma-3-4b-it-bf16.gguf", None, ("gemma-3-4b-it", "BF16")),
+        (
+            "/m/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+            "Q6_K - Medium",
+            ("Qwen4-35B-A3B", "Q6_K_XL"),
+        ),
+        (
+            "/m/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+            None,
+            ("Qwen3.8-Flash-Next-GSQ-RCO", "IQ3_XXS"),
+        ),
+        ("/m/mystery-00001-of-00003.gguf", "Q8_0", ("mystery", "Q8_0")),
         ("/m/mystery.gguf", "IQ4_XS - 4.25 bpw", ("mystery", "IQ4_XS")),
         ("/m/mystery", None, ("mystery", None)),
     ],
