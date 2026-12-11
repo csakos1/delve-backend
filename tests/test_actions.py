@@ -1,6 +1,8 @@
 """The quick actions and the report after a boot (C4, API 32): what a row says (pure), the
 service through the fake helper (refusals, the queue, the timeline, the SMART wait), the
-report once per boot, the routes."""
+report once per boot, the routes. W2 (API 34): the power-off and the waker's follow-ups,
+the reboot and the power-off refusing each other, the boot after a wake, telling a
+power-off apart while the backend stops."""
 
 from __future__ import annotations
 
@@ -8,6 +10,7 @@ import asyncio
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -20,12 +23,14 @@ from delve.actions import (
     BOOT_KEY,
     NAMES,
     STATE_KEY,
+    TZ,
     ActionError,
     ActionService,
     BootReport,
     action_entry,
     boot_report_entry,
     duration_text,
+    powering_off,
     size_text,
 )
 from delve.app import create_app
@@ -35,12 +40,14 @@ from delve.llama import LlamaClient
 from delve.machine import MachineService
 from delve.system import HelperClient
 from delve.timeline import KINDS, TimelineService
+from delve.waker import WakerClient
 
 from .fake_helper import FakeHelper
 from .fake_hermes import FakeHermes, StreamingASGITransport
 from .fake_llama import FakeLlama
 from .harness import FAST, Harness
 from .test_api import auth
+from .test_waker import TOKEN, FakeWaker
 
 pg = pytest.mark.pg
 
@@ -76,6 +83,17 @@ def test_action_rows() -> None:
     assert (reboot.title, reboot.subtitle) == ("Reboot asked", "in 10 s · by pixel")
     again = action_entry("reboot", T, "pixel", "ok", detail={"in_s": None, "already": True})
     assert again.subtitle == "already on its way · by pixel"
+    off = action_entry("poweroff", T, "pixel", "ok",
+                       detail={"in_s": 10, "wake_cancel": "ok", "cancelled": 2})  # fmt: skip
+    assert (off.title, off.subtitle, off.severity) == (
+        "Power off asked", "in 10 s · by pixel", "info",
+    )  # fmt: skip
+    assert off.detail["wake_cancel"] == "ok" and off.detail["cancelled"] == 2
+    unsure = action_entry("poweroff", T, "pixel", "ok",
+                          detail={"in_s": 10, "wake_cancel": "failed"})  # fmt: skip
+    assert (unsure.subtitle, unsure.severity) == (
+        "in 10 s · the waker did not answer · by pixel", "warn",
+    )  # fmt: skip
     failed = action_entry("hermes_restart", T, "pixel", "failed", error="Failed to connect")
     assert (failed.title, failed.subtitle, failed.severity) == (
         "Hermes restart failed", "Failed to connect · by pixel", "warn",
@@ -107,11 +125,19 @@ def test_boot_report_rows() -> None:
     assert (stopped.title, stopped.subtitle) == (
         "The machine is back · ready in 40 s", "llama-server stopped · Hermes 40 s",
     )  # fmt: skip
+    # W2: woken by the waker 20 s before the boot (16:56:40 UTC; Budapest is UTC+1 here)
+    woken = boot_report_entry(T, BOOT, booted, llama_s=72.0, llama_wanted=True, hermes_s=102.4,
+                              failed=[], woken_at=booted - timedelta(seconds=20),
+                              woken_by="akos@github")  # fmt: skip
+    assert woken.subtitle == "llama-server 1 min 12 s · Hermes 1 min 42 s · woken remotely at 17:56"
+    assert woken.detail["woken_at"] == "2026-12-08T16:56:40+00:00"
+    assert woken.detail["woken_by"] == "akos@github"
+    assert ok.detail["woken_at"] is None and ok.detail["woken_by"] is None
 
 
 def test_the_cli_knows_the_verbs() -> None:
     for verb in ("hermes.restart", "smart.refresh", "pacman.cache_status",
-                 "pacman.cache_clean", "host.reboot"):  # fmt: skip
+                 "pacman.cache_clean", "host.reboot", "host.poweroff"):  # fmt: skip
         assert verb in cli.HELPER_VERBS and verb not in cli.ARG_VERBS
 
 
@@ -214,6 +240,7 @@ async def test_refusals(env_: Env) -> None:
     env_.helper.pacman_busy = True
     assert await code("pacman_cache") == (409, "busy")
     assert await code("reboot") == (409, "busy")
+    assert await code("poweroff") == (409, "busy")
     assert not env_.h.mgr.held  # given back when the reboot was refused
     env_.helper.pacman_busy = False
     assert await code("updates_check") == (409, "job_missing")
@@ -304,10 +331,128 @@ async def test_reboot(env_: Env) -> None:
         ("Reboot asked", "in 10 s · by pixel"),
         ("Reboot asked", "already on its way · by pixel"),
     ]
-    # the machine never went down: the queue goes on after a while
+    # the machine never went down: the queue goes on after a while - asked twice, the
+    # second wait gives back what the queue was before the first (W2: not held for good)
     async with asyncio.timeout(5):
         while env_.h.mgr.held:  # noqa: ASYNC110
             await asyncio.sleep(0.02)
+
+
+@pg
+async def test_poweroff(h: Harness, helper: FakeHelper) -> None:
+    fw, pushed = FakeWaker(), Pushed()
+    waker = fw.client()
+    e = Env(h, helper, waker=waker, power=pushed)
+    try:
+        assert "poweroff" in [a["name"] for a in (await e.svc.list())["data"]]
+        row = await e.svc.run("poweroff", by="pixel")
+        assert row["last"]["detail"] == {
+            "in_s": 10, "already": False, "boot_id": BOOT, "stopped_run": None,
+            "wake_cancel": "ok", "cancelled": 2,
+        }  # fmt: skip
+        assert helper.calls[-2:] == ["host.status", "host.poweroff"]
+        (req,) = fw.requests  # the follow-ups stop first
+        assert (req.method, req.url.path) == ("POST", "/api/v1/wake/cancel")
+        assert req.headers["authorization"] == f"Bearer {TOKEN}"
+        assert [c["in_s"] for c in pushed.calls] == [10] and "at" in pushed.calls[0]
+        assert e.svc.told_down and h.mgr.held
+        # the reboot is refused while the power-off waits; the queue stays held
+        with pytest.raises(ActionError) as exc:
+            await e.svc.run("reboot", by="pixel")
+        assert (exc.value.status, exc.value.code, exc.value.message) == (
+            409, "going_down", "a power-off is on its way",
+        )  # fmt: skip
+        assert h.mgr.held
+        again = await e.svc.run("poweroff", by="pixel")
+        assert again["last"]["detail"]["already"] is True
+        assert [(r.title, r.subtitle, r.severity) for r in await e.rows()] == [
+            ("Power off asked", "in 10 s · by pixel", "info"),
+            ("Power off asked", "already on its way · by pixel", "info"),
+        ]
+        async with asyncio.timeout(5):  # it never went down: the queue goes on
+            while h.mgr.held:  # noqa: ASYNC110
+                await asyncio.sleep(0.02)
+    finally:
+        await e.svc.close()
+        await waker.aclose()
+
+
+@pg
+async def test_poweroff_without_the_waker(h: Harness, helper: FakeHelper) -> None:
+    fw, pushed = FakeWaker(), Pushed()
+    fw.status = 502  # tailscale serve answers, the waker behind it does not
+    waker = fw.client()
+    e = Env(h, helper, waker=waker, power=pushed)
+    try:
+        run = await active_run(h)
+        with pytest.raises(ActionError) as exc:
+            await e.svc.run("poweroff", by="pixel")
+        assert exc.value.code == "run_active" and fw.requests == []  # nothing done yet
+        row = await e.svc.run("poweroff", by="pixel", force=True)
+        detail = row["last"]["detail"]
+        assert (detail["wake_cancel"], detail["cancelled"], detail["stopped_run"]) == (
+            "failed", None, run,
+        )  # fmt: skip
+        assert "host.poweroff" in helper.calls and len(pushed.calls) == 1  # all the same
+        (r,) = await e.rows()
+        assert (r.subtitle, r.severity) == ("in 10 s · the waker did not answer · by pixel",
+                                            "warn")  # fmt: skip
+    finally:
+        await e.svc.close()
+        await waker.aclose()
+    # no waker set up, no push: the power-off alone
+    helper.poweroffs = 0
+    async with asyncio.timeout(5):  # the stopped run has ended
+        while h.mgr.active_run_id is not None:  # noqa: ASYNC110
+            await asyncio.sleep(0.02)
+    plain = Env(h, helper)
+    try:
+        row = await plain.svc.run("poweroff", by="pixel")
+        assert (row["last"]["detail"]["wake_cancel"], row["last"]["detail"]["cancelled"]) == (
+            None, None,
+        )  # fmt: skip
+        assert not plain.svc.told_down
+    finally:
+        await plain.svc.close()
+
+
+@pg
+async def test_a_refused_power_off_leaves_the_reboots_hold(env_: Env) -> None:
+    await env_.svc.run("reboot", by="pixel")
+    with pytest.raises(ActionError) as exc:
+        await env_.svc.run("poweroff", by="pixel")
+    assert (exc.value.code, exc.value.message) == ("going_down", "a reboot is on its way")
+    assert env_.h.mgr.held  # still the reboot's
+    assert [r.title for r in await env_.rows()] == ["Reboot asked"]  # a refusal is no row
+    async with asyncio.timeout(5):
+        while env_.h.mgr.held:  # noqa: ASYNC110
+            await asyncio.sleep(0.02)
+
+
+def _systemctl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> None:
+    exe = tmp_path / "systemctl"
+    exe.write_text(f"#!/bin/sh\n{script}\n")
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+
+
+async def test_powering_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    jobs = tmp_path / "jobs"
+    _systemctl(tmp_path, monkeypatch, f'[ "$1 $2 $3" = "list-jobs --no-legend --no-pager" ] '
+                                      f'&& cat "{jobs}"')  # fmt: skip
+    for listing, answer in (
+        ("1203 poweroff.target start waiting\n1250 delve-backend.service stop running\n", True),
+        ("88 halt.target start waiting\n", True),
+        ("1203 reboot.target start waiting\n1250 delve-backend.service stop running\n", False),
+        ("9 kexec.target start waiting\n10 poweroff.target start waiting\n", False),
+        ("", False),  # the backend restarting
+    ):
+        jobs.write_text(listing)
+        assert await powering_off() is answer, listing
+    _systemctl(tmp_path, monkeypatch, "sleep 5")
+    assert await powering_off(timeout_s=0.2) is False
+    monkeypatch.setenv("PATH", str(tmp_path / "nothing"))  # no systemctl at all
+    assert await powering_off() is False
 
 
 # --- after a boot ------------------------------------------------------------------------------
@@ -322,13 +467,14 @@ class Pushed:
 
 
 def report(h: Harness, helper: FakeHelper, llama: FakeLlama, now: datetime, *,
-           wanted: bool = True, wait_s: float = 2.0) -> tuple[BootReport, Pushed]:  # fmt: skip
+           wanted: bool = True, wait_s: float = 2.0,
+           waker: WakerClient | None = None) -> tuple[BootReport, Pushed]:  # fmt: skip
     pushed = Pushed()
     timeline = TimelineService(h.db, h.hub, HelperClient(helper.path), poll_s=0)
     br = BootReport(
         h.db, HelperClient(helper.path),
         LlamaClient("http://llama", transport=StreamingASGITransport(llama.app)), h.hermes,
-        llama_wanted=lambda: wanted, write=timeline.write, notify=pushed,
+        llama_wanted=lambda: wanted, write=timeline.write, notify=pushed, waker=waker,
         wait_s=wait_s, poll_s=0.05, clock=lambda: now,
     )  # fmt: skip
     return br, pushed
@@ -352,10 +498,15 @@ async def test_boot_report_once_per_boot(h: Harness, helper: FakeHelper) -> None
             "error": None, "detail": {"boot_id": "the-boot-before", "in_s": 10},
         }}))  # fmt: skip
         await s.commit()
-    br, pushed = report(h, helper, fl, now)
+    fw = FakeWaker()
+    fw.last_wake_at = _z(booted - timedelta(seconds=10))
+    waker = fw.client()
+    br, pushed = report(h, helper, fl, now, waker=waker)
     entry = await br.report()
+    await waker.aclose()
     assert entry is not None and entry.kind == "boot_report" and entry.ref == BOOT
     assert entry.detail["asked_by"] == "pixel"
+    assert fw.requests == [] and entry.detail["woken_at"] is None  # the reboot explains it
     assert entry.detail["llama_s"] == entry.detail["hermes_s"] == 120  # seen at once
     assert entry.title.startswith("The machine is back")
     assert len(pushed.calls) == 1 and pushed.calls[0]["title"] == entry.title
@@ -382,6 +533,44 @@ async def test_boot_report_waits_and_tells_what_is_not_up(h: Harness, helper: Fa
     stopped = await br2.report()
     assert stopped is not None and stopped.subtitle is not None
     assert stopped.subtitle.startswith("llama-server stopped")
+
+
+def _z(ts: datetime) -> str:
+    """As the waker writes its times."""
+    return ts.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+@pg
+async def test_boot_report_after_a_wake(h: Harness, helper: FakeHelper) -> None:
+    booted = datetime.fromtimestamp(helper.host["booted_at"], UTC)
+    now = booted + timedelta(minutes=2)
+    fw = FakeWaker()
+    waker = fw.client()
+    try:
+        woke = booted - timedelta(seconds=12)
+        fw.last_wake_at = _z(woke)
+        br, pushed = report(h, helper, FakeLlama(), now, waker=waker)
+        entry = await br.report()
+        assert entry is not None and entry.subtitle is not None
+        assert (entry.detail["woken_at"], entry.detail["woken_by"]) == (
+            woke.isoformat(), "akos@github",
+        )  # fmt: skip
+        assert entry.subtitle.endswith(f"woken remotely at {woke.astimezone(TZ):%H:%M}")
+        assert pushed.calls[0]["body"] == entry.subtitle
+        # a wake an hour before, one long after the boot, or no waker: not woken
+        for i, (last, status) in enumerate((
+            (_z(booted - timedelta(hours=1)), 200),
+            (_z(booted + timedelta(minutes=1)), 200),
+            (None, 200),
+            (_z(woke), 503),
+        )):  # fmt: skip
+            helper.host["boot_id"] = f"another-boot-{i:04d}-0000-0000-000000000000"
+            fw.last_wake_at, fw.status = last, status
+            br, _ = report(h, helper, FakeLlama(), now, waker=waker)
+            other = await br.report()
+            assert other is not None and other.detail["woken_at"] is None, (last, status)
+    finally:
+        await waker.aclose()
 
 
 @pg

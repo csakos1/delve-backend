@@ -434,12 +434,17 @@ def _timeline_shapes() -> dict[str, Any]:
         # C4 (API 32): action: one of action.name; by: the device; result: ok | started |
         # failed; error: null unless failed; then the action's own fields as in
         # action_last.detail (pacman_cache: removed, bytes, left; reboot: in_s, already,
-        # boot_id, stopped_run; hermes_restart: stopped_run; updates_check, water_level: job)
+        # boot_id, stopped_run; hermes_restart: stopped_run; updates_check, water_level: job;
+        # W2, API 34 - poweroff: those of reboot and wake_cancel: ok | failed | null (no
+        # waker set up), cancelled: the waker's follow-ups stopped, null unless ok; failed
+        # makes the row warn: a wake of the last 2 minutes may start the machine again)
         "timeline_action": detail(action_entry("hermes_restart", _T, "d", "ok")),
         # C4 (API 32): llama_s, hermes_s: seconds from the boot until the backend saw each
         # answer (null: not within waited_s); llama_wanted: false when it was stopped on
         # purpose; failed: the units failed when it looked; asked_by, asked_at: the device
-        # that asked for the reboot and when (null for a boot nobody asked for here)
+        # that asked for the reboot and when (null for a boot nobody asked for here);
+        # W2 (API 34): woken_at, woken_by: when the waker sent the wake this boot followed
+        # and the Tailscale login that asked (null: not woken, or a reboot from here)
         "timeline_boot_report": {
             **detail(
                 boot_report_entry(
@@ -454,11 +459,13 @@ def _timeline_shapes() -> dict[str, Any]:
 def _action_shapes() -> dict[str, Any]:
     """C4 (API 32). GET /api/v1/actions -> actions: every quick action in a fixed order
     (name: hermes_restart | smart_refresh | pacman_cache | updates_check | water_level |
-    reboot), runs: the active and queued runs (what hermes_restart and reboot end), jobs:
-    the terminal commands running now (what reboot ends). GET /api/v1/actions/{name} ->
-    action_one (preview: pacman_cache's dry run, else null; null too when the helper could
-    not say). POST /api/v1/actions/{name} {force?} -> action. running: one is under way;
-    last: null until it was done once."""
+    reboot | poweroff (W2, API 34)), runs: the active and queued runs (what hermes_restart,
+    reboot and poweroff end), jobs: the terminal commands running now (what reboot and
+    poweroff end). GET /api/v1/actions/{name} -> action_one (preview: pacman_cache's dry
+    run, else null; null too when the helper could not say). POST /api/v1/actions/{name}
+    {force?} -> action; 409 run_active | busy (pacman) | going_down (API 34: the other of
+    reboot and poweroff is on its way) | in_progress. running: one is under way; last: null
+    until it was done once."""
     last = {**_keys(last_out(_T, "d", "ok")), "detail": "object"}
     action = {**_keys(action_out("n", None, running=False)), "last": "action_last|null"}
     return {

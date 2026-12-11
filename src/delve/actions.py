@@ -1,4 +1,4 @@
-"""Quick actions without the model, and the report after a boot (C4, API 32).
+"""Quick actions without the model, and the report after a boot (C4, API 32; W2, API 34).
 
 What the app may ask the machine to do, each one fixed - nothing in a request chooses what
 runs (delve-infra D-68):
@@ -9,22 +9,32 @@ runs (delve-infra D-68):
     updates_check    the update check runs now (the agent's cron job `arch-updates`)
     water_level      the water level is read now (the cron job `balaton-water`)
     reboot           the machine restarts ten seconds later
+    poweroff         the machine powers off ten seconds later (W2, API 34)
 
 `GET /api/v1/actions` lists them with what each did last (`system_state['actions']`) and
 what an action that ends things would end now (the active and queued runs, the terminal
 commands running); `GET /api/v1/actions/{name}` is one, with its preview (pacman_cache:
-the dry run's packages and bytes); `POST /api/v1/actions/{name}` does it. hermes_restart
-and reboot end an active run: refused (409 `run_active`) unless `force`, which stops it
-first; the queue waits meanwhile. The reboot and the cleanup are refused while pacman
-runs (409 `busy`). One of a name at a time (409 `in_progress`). Each one done or failed is
-a timeline row (`action`, with the device that asked); the hub event `actions.updated`
-names the action whose row changed.
+the dry run's packages and bytes); `POST /api/v1/actions/{name}` does it. hermes_restart,
+reboot and poweroff end an active run: refused (409 `run_active`) unless `force`, which
+stops it first; the queue waits meanwhile. The reboot, the power-off and the cleanup are
+refused while pacman runs (409 `busy`); the reboot and the power-off while the other one
+is on its way (409 `going_down`). One of a name at a time (409 `in_progress`). Each one
+done or failed is a timeline row (`action`, with the device that asked); the hub event
+`actions.updated` names the action whose row changed.
+
+The power-off first stops the waker's follow-ups (delve-infra D-70): a wake sends once
+more 20, 60 and 120 s later, and one of those would start the machine again. Without an
+answer from the waker it powers off all the same (`wake_cancel: "failed"`). Then a data
+push (`system`, event `power`) tells the phones that the machine is going down - and again
+when the system powers off from elsewhere (its own menu, its button), sent while the
+backend stops.
 
 After a boot `BootReport` waits until llama-server (unless it was stopped on purpose) and
 Hermes answer, at most `wait_s`, then writes what it found to the timeline (`boot_report`:
 how long each took after the boot, the failed units, who asked for the reboot) and pushes
 it (`system`, event `boot`). Once per boot (`system_state['boot_report']`), and only for a
-boot the backend saw from its start: one hours old is the backend restarting.
+boot the backend saw from its start: one hours old is the backend restarting. A boot no
+reboot from here explains may have been a wake: the waker says when it sent the last one.
 """
 
 from __future__ import annotations
@@ -36,6 +46,7 @@ import time
 from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
@@ -49,6 +60,7 @@ from delve.machine import MachineService, units_out
 from delve.runs.manager import NotFound, RunManager
 from delve.system import HelperClient, HelperFailed, HelperUnavailable
 from delve.timeline import SUBTITLE_MAX, TITLE_MAX, Entry, _clip
+from delve.waker import WakerClient, WakerUnavailable
 
 log = logging.getLogger("delve.actions")
 
@@ -59,6 +71,7 @@ NAMES = (
     "updates_check",
     "water_level",
     "reboot",
+    "poweroff",
 )
 LABELS = {
     "hermes_restart": "Hermes restart",
@@ -67,9 +80,11 @@ LABELS = {
     "updates_check": "Update check",
     "water_level": "Water level check",
     "reboot": "Reboot",
+    "poweroff": "Power off",
 }
 CRON_JOBS = {"updates_check": "arch-updates", "water_level": "balaton-water"}
-ENDS_A_RUN = frozenset({"hermes_restart", "reboot"})
+ENDS_A_RUN = frozenset({"hermes_restart", "reboot", "poweroff"})
+GOES_DOWN = {"reboot": "host.reboot", "poweroff": "host.poweroff"}
 RESULTS = ("ok", "started", "failed")
 STATE_KEY = "actions"
 BOOT_KEY = "boot_report"
@@ -80,9 +95,15 @@ CRON_TIMEOUT_S = 35.0
 SMART_WAIT_S = 240.0  # a new SMART summary is expected by then
 SMART_POLL_S = 10.0
 HERMES_BACK_S = 200.0  # the gateway's start waits up to 120 s for llama
-REBOOT_GIVE_UP_S = 180.0  # a reboot asked this long ago that did not come: the queue goes on
+# a reboot or power-off asked this long ago that did not come: the queue goes on
+REBOOT_GIVE_UP_S = 180.0
 REPORT_WITHIN = timedelta(minutes=15)  # a boot older than this when the backend starts
-ASKED_WITHIN = timedelta(minutes=10)  # a reboot asked this long before the boot is its cause
+ASKED_WITHIN = timedelta(minutes=10)  # a reboot or a wake this long before the boot: its cause
+WAKE_SKEW = timedelta(seconds=30)  # the waker's clock and this one's, early after a boot
+TZ = ZoneInfo("Europe/Budapest")
+STOPPING_TIMEOUT_S = 1.5
+POWERING_OFF = frozenset({"poweroff.target", "halt.target"})
+RESTARTING = frozenset({"reboot.target", "kexec.target", "soft-reboot.target"})
 
 
 class ActionError(Exception):
@@ -183,10 +204,13 @@ def action_entry(
         title = "Update check started"
     elif name == "water_level":
         title = "Water level check started"
-    elif name == "reboot":
-        title = "Reboot asked"
+    elif name in GOES_DOWN:
+        title = "Reboot asked" if name == "reboot" else "Power off asked"
         in_s = _int(d.get("in_s"))
         what = f"in {in_s} s" if in_s else ("already on its way" if d.get("already") else None)
+        if d.get("wake_cancel") == "failed":
+            severity = "warn"
+            what = " · ".join(p for p in (what, "the waker did not answer") if p)
     else:
         title = label
     subtitle = " · ".join(p for p in (what, who) if p) or None
@@ -213,10 +237,15 @@ def boot_report_entry(
     failed: list[str],
     asked_by: str | None = None,
     asked_at: datetime | None = None,
+    woken_at: datetime | None = None,
+    woken_by: str | None = None,
     waited_s: float = 0.0,
 ) -> Entry:
     """How the machine came up: llama-server and Hermes in how long after the boot (as the
-    backend first saw them; None: not within the wait), the units failed when it looked."""
+    backend first saw them; None: not within the wait), the units failed when it looked;
+    who asked for the reboot, or when the waker woke it (W2: `woken_by` is the waker's
+    `Tailscale-User-Login`, the same for every device of one person, so the row says
+    "woken remotely" and the time, local)."""
     llama_ok = llama_s is not None or not llama_wanted
     up = llama_ok and hermes_s is not None
     ready = max(s for s in (llama_s, hermes_s, 0.0) if s is not None)
@@ -236,6 +265,7 @@ def boot_report_entry(
         else ("llama-server stopped" if not llama_wanted else None),
         f"Hermes {duration_text(hermes_s)}" if hermes_s is not None else None,
         f"asked by {asked_by}" if asked_by else None,
+        f"woken remotely at {woken_at.astimezone(TZ):%H:%M}" if woken_at is not None else None,
     ]
     detail = {
         "boot_id": boot_id,
@@ -246,6 +276,8 @@ def boot_report_entry(
         "failed": failed[:20],
         "asked_by": asked_by,
         "asked_at": _iso(asked_at),
+        "woken_at": _iso(woken_at),
+        "woken_by": woken_by,
         "waited_s": round(waited_s),
     }
     return Entry(
@@ -282,6 +314,34 @@ async def _save(sm: async_sessionmaker[AsyncSession], key: str, value: dict[str,
 Write = Callable[[list[Entry]], Awaitable[int]]
 
 
+async def powering_off(timeout_s: float = STOPPING_TIMEOUT_S) -> bool:
+    """True while the system powers off: systemd's job queue holds poweroff.target or
+    halt.target, and no reboot. Read while the backend stops, to tell a power-off from the
+    machine's own menu or button apart from the backend restarting (or a reboot); False
+    whenever it cannot tell. `systemctl list-jobs` needs no privilege; the D-Bus broker
+    stops after the backend (it is ordered before basic.target)."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "systemctl", "list-jobs", "--no-legend", "--no-pager",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )  # fmt: skip
+    except OSError:
+        return False
+    try:
+        async with asyncio.timeout(timeout_s):
+            out, _ = await proc.communicate()
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.wait()
+        return False
+    words = set(out.decode(errors="replace").split())
+    return bool(words & POWERING_OFF) and not words & RESTARTING
+
+
 # --- the actions -------------------------------------------------------------------------
 
 
@@ -297,6 +357,8 @@ class ActionService:
         machine: MachineService | None = None,
         jobs: Callable[[], Awaitable[int]] | None = None,
         write: Write | None = None,
+        waker: WakerClient | None = None,
+        power: Callable[..., None] | None = None,
         smart_wait_s: float = SMART_WAIT_S,
         smart_poll_s: float = SMART_POLL_S,
         hermes_back_s: float = HERMES_BACK_S,
@@ -312,6 +374,8 @@ class ActionService:
         self._machine = machine
         self._jobs = jobs  # JobsService: how many terminal commands are running
         self._write = write  # TimelineService.write
+        self._waker = waker  # the follow-ups of a recent wake stop before a power-off
+        self._power = power  # PushService.power: the phones learn the machine goes down
         self._smart_wait_s = smart_wait_s
         self._smart_poll_s = smart_poll_s
         self._hermes_back_s = hermes_back_s
@@ -319,6 +383,11 @@ class ActionService:
         self._locks = {name: asyncio.Lock() for name in NAMES}
         self._last: dict[str, dict[str, Any]] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
+        # a reboot or power-off on its way: the wait that gives the queue back, and what
+        # the queue was before the first one held it
+        self._down: asyncio.Task[None] | None = None
+        self._down_was_held = False
+        self._told_down: float | None = None  # monotonic: when the power push went out
 
     # --- reads --------------------------------------------------------------------------
 
@@ -356,6 +425,18 @@ class ActionService:
             "jobs": jobs,
             "updated_at": self._clock().isoformat(),
         }
+
+    @property
+    def told_down(self) -> bool:
+        """The phones were told of a power-off asked here, recently enough that it is the
+        one the system is doing now."""
+        return (
+            self._told_down is not None
+            and time.monotonic() - self._told_down < self._reboot_give_up_s
+        )
+
+    def _going_down(self) -> bool:
+        return self._down is not None and not self._down.done()
 
     async def get(self, name: str) -> dict[str, Any]:
         """One action; pacman_cache with the dry run's numbers (`preview`: packages, bytes,
@@ -399,6 +480,9 @@ class ActionService:
                     503, "helper_unavailable", "the privileged helper is not reachable"
                 ) from exc
             except HelperFailed as exc:
+                if exc.code == "busy" and "on its way" in (exc.message or ""):
+                    # the helper: "a reboot is on its way" / "a power-off is on its way"
+                    raise ActionError(409, "going_down", exc.message) from exc
                 if exc.code == "busy":
                     raise ActionError(409, "busy", "pacman is running") from exc
                 if exc.code == "unknown_verb":
@@ -424,11 +508,13 @@ class ActionService:
             return "ok", {k: _int(raw.get(k)) or 0 for k in ("removed", "bytes", "left")}
         if name in CRON_JOBS:
             return "started", await self._cron(CRON_JOBS[name])
-        # the two that end what is running
+        # the three that end what is running
         active = self._mgr.active_run_id
         if active is not None and not force:
             raise ActionError(409, "run_active", "a run is active; this would end it")
-        was_held = self._mgr.held
+        # while a reboot or a power-off is on its way, the hold is that one's to give back
+        going_down = self._going_down()
+        was_held = self._down_was_held if going_down else self._mgr.held
         self._mgr.hold(True)  # no queued run may start meanwhile
         try:
             if active is not None:
@@ -439,19 +525,41 @@ class ActionService:
                 self._spawn(self._release_after_hermes(was_held), "hermes-back")
                 return "ok", {"stopped_run": active}
             host = await self._helper.call("host.status", timeout_s=STATUS_TIMEOUT_S)
-            raw = await self._helper.call("host.reboot", timeout_s=CONTROL_TIMEOUT_S)
+            wake = await self._cancel_wake() if name == "poweroff" else {}
+            raw = await self._helper.call(GOES_DOWN[name], timeout_s=CONTROL_TIMEOUT_S)
         except BaseException:
-            self._mgr.hold(was_held)
+            if not going_down:
+                self._mgr.hold(was_held)
             raise
-        # the reboot: the queue stays held until the machine goes down - or, should it not,
-        # until REBOOT_GIVE_UP has passed
-        self._spawn(self._release_if_still_here(was_held), "reboot-wait")
+        # the queue stays held until the machine goes down - or, should it not, until
+        # REBOOT_GIVE_UP has passed; a second ask waits anew, giving back the same
+        if self._down is not None:
+            self._down.cancel()
+        self._down_was_held = was_held
+        self._down = self._spawn(self._release_if_still_here(was_held), "down-wait")
+        in_s = _int(raw.get("in_s"))
+        if name == "poweroff" and self._power is not None:
+            self._told_down = time.monotonic()
+            self._power(in_s=in_s or 0, at=self._clock().isoformat())
         return "ok", {
-            "in_s": _int(raw.get("in_s")),
+            "in_s": in_s,
             "already": raw.get("already") is True,
             "boot_id": host.get("boot_id"),
             "stopped_run": active,
+            **wake,
         }
+
+    async def _cancel_wake(self) -> dict[str, Any]:
+        """The waker's follow-ups stop (delve-infra D-70); the power-off goes on without
+        an answer."""
+        if self._waker is None:
+            return {"wake_cancel": None, "cancelled": None}
+        try:
+            n = await self._waker.cancel()
+        except WakerUnavailable as exc:
+            log.warning("waker: the follow-ups were not stopped", extra={"error": str(exc)[:200]})
+            return {"wake_cancel": "failed", "cancelled": None}
+        return {"wake_cancel": "ok", "cancelled": n}
 
     async def _cron(self, job_name: str) -> dict[str, Any]:
         listing = await self._helper.call("agent.cron.list", timeout_s=CRON_TIMEOUT_S)
@@ -520,10 +628,11 @@ class ActionService:
             "actions.updated", {"name": name, "updated_at": self._clock().isoformat()}
         )
 
-    def _spawn(self, coro: Coroutine[Any, Any, None], what: str) -> None:
+    def _spawn(self, coro: Coroutine[Any, Any, None], what: str) -> asyncio.Task[None]:
         task = asyncio.create_task(coro, name=f"action-{what}")
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        return task
 
     async def _smart_done(self, before: int | None) -> None:
         """Until the disks' SMART summary is newer than the one before the start; the
@@ -553,7 +662,7 @@ class ActionService:
 
     async def _release_if_still_here(self, was_held: bool) -> None:
         await asyncio.sleep(self._reboot_give_up_s)
-        log.warning("the machine did not reboot; the queue goes on")
+        log.warning("the machine did not go down; the queue goes on")
         self._mgr.hold(was_held)
 
     async def _release_after_hermes(self, was_held: bool) -> None:
@@ -569,7 +678,8 @@ class ActionService:
             else:
                 log.warning("hermes did not answer after its restart")
         finally:
-            self._mgr.hold(was_held)
+            if not self._going_down():  # a reboot or power-off asked meanwhile keeps it
+                self._mgr.hold(was_held)
 
     async def close(self) -> None:
         for t in list(self._tasks):
@@ -593,6 +703,7 @@ class BootReport:
         llama_wanted: Callable[[], bool],
         write: Write,
         notify: Callable[..., None] | None = None,
+        waker: WakerClient | None = None,
         wait_s: float = 180.0,
         poll_s: float = 5.0,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -604,6 +715,7 @@ class BootReport:
         self._llama_wanted = llama_wanted  # not when it was stopped on purpose
         self._write = write
         self._notify = notify  # PushService.boot
+        self._waker = waker  # when it sent the last wake (W2)
         self._wait_s = wait_s
         self._poll_s = poll_s
         self._clock = clock
@@ -691,6 +803,15 @@ class BootReport:
             prior = (reboot.get("detail") or {}).get("boot_id")
             if at is not None and prior != boot_id and timedelta(0) <= booted - at <= ASKED_WITHIN:
                 asked_by, asked_at = reboot.get("by"), at
+        woken_at, woken_by = None, None
+        if asked_at is None and self._waker is not None:
+            try:
+                wake_at, by = await self._waker.last_wake()
+            except WakerUnavailable as exc:
+                log.warning("boot report: no waker", extra={"error": str(exc)[:200]})
+                wake_at, by = None, None
+            if wake_at is not None and -WAKE_SKEW <= booted - wake_at <= ASKED_WITHIN:
+                woken_at, woken_by = wake_at, by
 
         def since_boot(at: datetime | None) -> float | None:
             return max(0.0, (at - booted).total_seconds()) if at is not None else None
@@ -705,6 +826,8 @@ class BootReport:
             failed=failed,
             asked_by=asked_by if isinstance(asked_by, str) else None,
             asked_at=asked_at,
+            woken_at=woken_at,
+            woken_by=woken_by,
             waited_s=time.monotonic() - t0,
         )
         await self._write([entry])

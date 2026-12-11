@@ -520,6 +520,68 @@ async def test_a_failed_model_switch_is_pushed(rig: Rig) -> None:
 
 
 @pg
+async def test_the_machine_going_down_goes_to_every_phone(rig: Rig) -> None:
+    """W2: a data push for the widget - whatever `notify.system` says, never on a socket."""
+    async with rig.h.db() as s:
+        await s.execute(
+            update(Device).where(Device.id == rig.devices["pixel"]).values(notify={"system": False})
+        )
+        await s.commit()
+    at = "2026-12-11T21:40:00+00:00"
+    rig.push.power(in_s=10, at=at)
+    await rig.drain()
+    assert sorted(m["token"] for m in rig.google.sends) == ["fcm-pixel", "fcm-quiet"]
+    msg = rig.google.sends[0]
+    assert msg["data"] == {"kind": "system", "event": "power", "state": "down", "in_s": "10",
+                           "at": at}  # fmt: skip
+    assert msg["android"] == {"priority": "HIGH", "ttl": "600s", "collapse_key": "power"}
+    # the system powering off while the backend stops: sent at once, not queued
+    assert await rig.push.power_now(at="2026-12-11T21:50:00+00:00") is True
+    assert [m["data"]["in_s"] for m in rig.google.sends[2:]] == ["0", "0"]
+    assert (await rig.log())[-1] == ("system", "power:2026-12-11T21:50:00+00:00", True)
+    late = PushService(rig.h.db, client_for(rig.google), Presence())
+    try:
+        assert await late.power_now(at="x", timeout_s=0.0) is False  # out of time
+    finally:
+        await late.close()
+
+
+@pg
+async def test_a_power_off_from_elsewhere_is_told_while_the_backend_stops(
+    env: pytest.MonkeyPatch,
+    migrated_url: str,
+    fake: FakeHermes,
+    db: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    key = tmp_path / "fcm.json"
+    key.write_text(json.dumps(sa_dict()))
+    env.setenv("DELVE_DATABASE_URL", migrated_url)
+    env.setenv("FCM_SERVICE_ACCOUNT_FILE", str(key))
+    asked: list[bool] = []
+
+    async def powering_off() -> bool:
+        asked.append(True)
+        return True
+
+    env.setattr("delve.app.powering_off", powering_off)
+    await _device(db, "pixel", "fcm-pixel")
+    google = FakeGoogle()
+    app = create_app(
+        Settings(),  # type: ignore[call-arg]
+        hermes_transport=StreamingASGITransport(fake.app),
+        timing=FAST,
+        push_transport=google.transport(),
+    )
+    async with app.router.lifespan_context(app):
+        assert google.sends == []
+    assert asked == [True]
+    assert [(m["token"], m["data"]["event"], m["data"]["in_s"]) for m in google.sends] == [
+        ("fcm-pixel", "power", "0"),
+    ]  # fmt: skip
+
+
+@pg
 async def test_the_end_of_a_command_goes_to_the_phones_only(h: Harness) -> None:
     """T6: FCM to the phones with `notify.terminal`; never to a socket - the desktop app
     is where the command ran - and nothing of the command in the log table."""

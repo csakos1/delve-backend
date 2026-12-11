@@ -7,6 +7,7 @@ import logging
 import platform
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -14,7 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from delve import API_REVISION, REVISION, __version__
-from delve.actions import ActionService, BootReport
+from delve.actions import ActionService, BootReport, powering_off
 from delve.alerts import AlertService, Thresholds
 from delve.api import actions as actions_api
 from delve.api import alerts as alerts_api
@@ -57,6 +58,7 @@ from delve.stt import Fixes, SpeechService, SttClient
 from delve.system import HelperClient, SystemService
 from delve.timeline import TimelineService
 from delve.tts import TtsClient, VoiceService
+from delve.waker import WakerClient
 from delve.watches import WatchService
 
 log = logging.getLogger("delve.app")
@@ -71,9 +73,10 @@ def create_app(
     timing: Timing | None = None,
     push_transport: httpx.AsyncBaseTransport | None = None,
     system_options: dict[str, float] | None = None,
+    wake_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
-    """`hermes_transport`, `llama_transport`, `run_worker`, `timing`, `push_transport` and
-    `system_options` (SystemService timings) exist for tests."""
+    """`hermes_transport`, `llama_transport`, `run_worker`, `timing`, `push_transport`,
+    `system_options` (SystemService timings) and `wake_transport` exist for tests."""
     settings = settings or get_settings()
 
     @asynccontextmanager
@@ -244,14 +247,18 @@ def create_app(
         async def running_jobs() -> int:
             return len((await jobs.view())["data"])
 
+        waker: WakerClient | None = None
+        if settings.wake_url is not None and settings.wake_token is not None:
+            token = settings.wake_token.get_secret_value()
+            waker = WakerClient(settings.wake_url, token, transport=wake_transport)
         app.state.actions = ActionService(
             sessionmaker, hub, helper, manager, hermes, machine=machine, jobs=running_jobs,
-            write=timeline.write,
+            write=timeline.write, waker=waker, power=push.power,
         )  # fmt: skip
         boot_report = BootReport(
             sessionmaker, helper, llama, hermes,
             llama_wanted=lambda: system.intent != "stopped", write=timeline.write,
-            notify=push.boot, wait_s=settings.boot_report_wait_s,
+            notify=push.boot, waker=waker, wait_s=settings.boot_report_wait_s,
         )  # fmt: skip
 
         async def side_work() -> bool:
@@ -281,6 +288,14 @@ def create_app(
             yield
         finally:
             app.state.mirror.close()  # first: a waiting poll of the agent ends here
+            # W2: the system powering off from elsewhere - the phones' widget learns now
+            try:
+                told = app.state.actions.told_down
+                if push.fcm is not None and not told and await powering_off():
+                    sent = await push.power_now(at=datetime.now(UTC).isoformat())
+                    log.info("powering off: the power push", extra={"sent": sent})
+            except Exception:
+                log.exception("powering off: no power push")
             await boot_report.close()
             await app.state.actions.close()
             await alerts.close()
@@ -299,6 +314,8 @@ def create_app(
             await push.close()
             await hermes.aclose()
             await llama.aclose()
+            if waker is not None:
+                await waker.aclose()
             await engine.dispose()
             log.info("shutdown")
 

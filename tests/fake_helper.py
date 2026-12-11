@@ -60,6 +60,7 @@ class FakeHelper:
         self.cache: dict[str, Any] = {"packages": 143, "bytes": 2265595166, "keep": 2}
         self.pacman_busy = False
         self.reboots = 0
+        self.poweroffs = 0  # W2: host.poweroff; the two refuse each other once one waits
         self._server: socketserver.ThreadingUnixStreamServer | None = None
 
     def answer(self, verb: str, arg: str | None = None) -> dict[str, Any]:
@@ -119,14 +120,21 @@ class FakeHelper:
             data = {"started": True, "smart_at": before}
         elif verb == "pacman.cache_status":
             data = {**self.cache, "busy": self.pacman_busy}
-        elif verb in ("pacman.cache_clean", "host.reboot") and self.pacman_busy:
+        elif verb in ("pacman.cache_clean", "host.reboot", "host.poweroff") and self.pacman_busy:
             return {"ok": False, "error": "busy", "message": "pacman is running"}
+        elif verb == "host.reboot" and self.poweroffs:
+            return {"ok": False, "error": "busy", "message": "a power-off is on its way"}
+        elif verb == "host.poweroff" and self.reboots:
+            return {"ok": False, "error": "busy", "message": "a reboot is on its way"}
         elif verb == "pacman.cache_clean":
             data = {"removed": self.cache["packages"], "bytes": self.cache["bytes"], "left": 0}
             self.cache.update(packages=0, bytes=0)
         elif verb == "host.reboot":
             self.reboots += 1
             data = {"in_s": 10 if self.reboots == 1 else None, "already": self.reboots > 1}
+        elif verb == "host.poweroff":
+            self.poweroffs += 1
+            data = {"in_s": 10 if self.poweroffs == 1 else None, "already": self.poweroffs > 1}
         elif verb == "agent.incidents":
             data = self.responses[f"agent.incidents/{self.incidents}"]
         elif verb == "pacman.log":

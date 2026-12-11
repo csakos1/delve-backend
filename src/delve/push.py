@@ -38,7 +38,11 @@ Kinds (every value is a string, as FCM requires):
   `switch_down`), `to, back, at`; or how the machine came up after a boot (C4, API 32):
   `event` `boot`, `title, body` (written here, English, as the timeline row's), `severity`
   (`info`/`warn`), `event_id` (the timeline row; empty when unknown), `at`. To devices
-  with `notify.system`.
+  with `notify.system`. Or (W2, API 34) the machine is going down: `event` `power`,
+  `state` (`down`), `in_s` (seconds until it powers off: 10 when asked from here, 0 when
+  the system already powers off), `at`. Shows nothing - the app's widget changes - so it
+  goes to every device with an FCM token, whatever its `notify`, never on a socket; TTL
+  10 minutes, collapse key `power`.
 * `alert` (C3, API 28) - an alert fired, or a warning became an alert (`delve.alerts`):
   `id, rule, key, severity` (`warn`/`alert`), `change` (`fired`/`escalated`), `target`
   (`machine`/`system`/`timeline`/`settings`: where the app opens), `title, subtitle,
@@ -128,6 +132,7 @@ CARD_TTL_S = 12 * 3600
 WATCH_TTL_S = 24 * 3600
 NEWS_TTL_S = 12 * 3600
 SYSTEM_TTL_S = 6 * 3600
+POWER_TTL_S = 600  # later than that the widget's own check has seen it
 ALERT_TTL_S = 24 * 3600
 TERMINAL_TTL_S = 2 * 3600
 TERMINAL_COMMAND_CHARS = 120
@@ -506,6 +511,30 @@ class PushService:
                               "severity": severity, "event_id": event_id, "at": at})  # fmt: skip
             self._queue.put_nowait(_Job("system", ref))
 
+    def power(self, *, in_s: int, at: str) -> None:
+        """The machine is going down (W2): a power-off asked from the app, `in_s` seconds
+        from now. Called by the ActionService once the helper's timer is set."""
+        if self.fcm is not None:
+            ref = json.dumps({"event": "power", "state": "down", "in_s": in_s, "at": at})
+            self._queue.put_nowait(_Job("system", ref))
+
+    async def power_now(self, *, at: str, timeout_s: float = 2.0) -> bool:
+        """The system powers off from elsewhere (its menu, its button) and the backend is
+        stopping: sent here and now, not through the queue the close is about to end.
+        Best effort; False when it was not (fully) sent in time."""
+        if self.fcm is None:
+            return False
+        ref = json.dumps({"event": "power", "state": "down", "in_s": 0, "at": at})
+        try:
+            async with asyncio.timeout(timeout_s):
+                await self._system(ref)
+        except TimeoutError:
+            return False
+        except Exception:
+            log.exception("push failed", extra={"kind": "system", "ref": "power"})
+            return False
+        return True
+
     def terminal(self, job: Mapping[str, Any]) -> None:
         """A command in a terminal ended (T6); called by the JobsService. The command's
         text travels in the queue only: nothing of it is stored or logged."""
@@ -723,6 +752,19 @@ class PushService:
 
     async def _system(self, ref: str) -> None:
         d = json.loads(ref)
+        if d.get("event") == "power":
+            power = {
+                "kind": "system",
+                "event": "power",
+                "state": str(d.get("state") or "down"),
+                "in_s": str(int(d.get("in_s") or 0)),
+                "at": str(d.get("at") or ""),
+            }
+            await self._send(
+                None, "system", f"power:{power['at']}", power, high=True, ttl_s=POWER_TTL_S,
+                collapse_key="power", sockets=False,
+            )  # fmt: skip
+            return
         if d.get("event") == "boot":
             boot = {
                 "kind": "system",
@@ -808,7 +850,7 @@ class PushService:
 
     async def _send(
         self,
-        setting: str,
+        setting: str | None,
         kind: str,
         ref: str,
         data: dict[str, str],
@@ -828,7 +870,7 @@ class PushService:
         targets = [
             (dev_id, tok)
             for dev_id, tok, notify in rows
-            if notify_settings(notify)[setting] and str(dev_id) != exclude
+            if (setting is None or notify_settings(notify)[setting]) and str(dev_id) != exclude
         ]
         for dev_id, tok in targets:
             if tok is None:

@@ -1,5 +1,5 @@
 {
-  "api_revision": 33,
+  "api_revision": 34,
   "rest": [
     {
       "method": "GET",
@@ -1271,7 +1271,9 @@
       "hermes_s": true,
       "llama_s": true,
       "llama_wanted": true,
-      "waited_s": true
+      "waited_s": true,
+      "woken_at": true,
+      "woken_by": true
     },
     "actions": {
       "data": "action[]",

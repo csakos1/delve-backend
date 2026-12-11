@@ -1,5 +1,6 @@
-"""REST for the quick actions (C4, API 32): `GET /actions`, `GET /actions/{name}` (with the
-cache cleanup's dry run), `POST /actions/{name}` (`force` ends an active run)."""
+"""REST for the quick actions (C4, API 32; the power-off W2, API 34): `GET /actions`,
+`GET /actions/{name}` (with the cache cleanup's dry run), `POST /actions/{name}` (`force`
+ends an active run)."""
 
 from __future__ import annotations
 

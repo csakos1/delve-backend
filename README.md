@@ -53,6 +53,7 @@ fixtures) lives in [`delve-infra`](https://github.com/csakos1/delve-infra).
 | 29 | Speech (V3c, API 31): `POST /api/v1/tts/prepare` turns an answer (Markdown) into the segments the voice reads (numbers, units, abbreviations, dates written out; code and tables as one sentence; cut after ~1500 characters), `POST /api/v1/tts` speaks one through `delve-tts` on the machine (delve-infra, D-67: OmniVoice) as WAV; `POST /stt?speak=1` warms the voice up, llama-server's start unloads it; `/meta` `tts`; `/etc/delve/tts-say.conf`; `delve-backend tts` | done |
 | 30 | Quick actions and the report after a boot (C4, API 32): `GET /api/v1/actions`, `POST /api/v1/actions/{name}` - Hermes restart, SMART now, the package cache cleanup with its dry run, the update check and the water level now, the reboot (`force` ends an active run, the queue waits; refused while pacman runs) - through the helper's fixed verbs (delve-infra D-68), each one a timeline row (`action`); after a boot a `boot_report` row and the push `system` `boot`; the CPU's temperature in `/system`; `must` in the News sections | done |
 | 31 | Waking the machine (W1, API 33): `GET /api/v1/wake` hands the app the waking device's tailnet address and token (`DELVE_WAKE_URL`, `DELVE_WAKE_TOKEN`; delve-infra D-69), for when the machine and the backend are off | done |
+| 32 | The machine on and off (W2, API 34): the action `poweroff` - the helper's `host.poweroff` (delve-infra D-70), the waker's follow-ups stopped first, refused while a reboot is on its way and the other way round (409 `going_down`); the data push `system` `power` to the phones, also when the system powers off from elsewhere; the boot report says when the machine was woken (N1071) | done |
 
 ## Development
 
@@ -674,7 +675,7 @@ needs outbound HTTPS for this (delve-infra drop-in `delve-backend.service.d/fcm.
 | `card` | `card_id, type` (`brief`), `severity, date, uptime_s, updates_count, open_incidents, llama_state, late_by_s, level_cm, lake_avg_cm, alerts_firing` (C3; empty without alerts) | a new morning brief (at most an hour old), to devices with `notify.brief`; high priority, collapse key `brief` |
 | `watch` | `change` (`hit`/`available`), `slug, name, item` (the `watch_item` id), `item_id, title` (≤ 120), `price, reason` (≤ 240), `url, reserved` (`true`/`false`) | a watcher's hit, and a reserved hit that became available, to devices with `notify.watches` (on by default); high priority, collapse key `watch:<slug>:<item_id>`, TTL 24 h |
 | `news` | `item` (the `news_item` id), `title` (≤ 120), `publisher, topic` (its name), `why` (≤ 240), `url, score`, `sources` (the number of its sources, itself included; API 20) | a must-read story (see "News"), to devices with `notify.news` (off by default; the app's Settings → Notifications → News); high priority, collapse key `news:<item>`, TTL 12 h |
-| `system` | `event` (`switch_failed`/`switch_down`), `to`, `back` (model names as shown; `back` empty when there was nothing to go back to), `at` | a model switch that did not work: the previous model is loaded again (`switch_failed`) or llama-server is not running (`switch_down`), to devices with `notify.system` (on by default); high priority, collapse key `llama-switch`, TTL 6 h; or `event` `boot`, `title`, `body`, `severity` (`info`/`warn`), `event_id` (the `boot_report` row), `at`: how the machine came up after a boot (see "Quick actions"; API 32), collapse key `boot` |
+| `system` | `event` (`switch_failed`/`switch_down`), `to`, `back` (model names as shown; `back` empty when there was nothing to go back to), `at` | a model switch that did not work: the previous model is loaded again (`switch_failed`) or llama-server is not running (`switch_down`), to devices with `notify.system` (on by default); high priority, collapse key `llama-switch`, TTL 6 h; or `event` `boot`, `title`, `body`, `severity` (`info`/`warn`), `event_id` (the `boot_report` row), `at`: how the machine came up after a boot (see "Quick actions"; API 32), collapse key `boot`; or `event` `power`, `state` (`down`), `in_s` (`10` when asked from here, `0` when the system already powers off), `at`: the machine is going down (W2, API 34) - shows nothing, the app's widget changes, so to **every device with an FCM token whatever its `notify`**, never on a socket; collapse key `power`, TTL 10 min |
 | `terminal` | `id, exit_code, duration_s`, `command` (≤ 120; empty when typed with a leading space or `command_in_push` is off), `session, window` (tmux; empty outside it), `terminal, tty, cwd`, `note` (the command's last progress note), `ended_at` | a command in one of the operator's terminals ended after at least `notify_after_s` seconds (see "Running commands"; API 25), to devices with `notify.terminal` (on by default) **that have an FCM token** - never on a socket; high priority, no collapse key, TTL 2 h |
 | `alert` | `id, rule, key, severity` (`warn`/`alert`), `change` (`fired`/`escalated`), `target` (`machine`/`system`/`timeline`/`settings`), `title` (≤ 160), `subtitle` (≤ 240), `started_at` | an alert fired, or a warning became an alert (see "Alerts"; API 28), to devices with `notify.alerts` (on by default) - `push_failing` not to the device it is about; high priority, collapse key `alert:<id>`, TTL 24 h |
 | `alert_resolved` | `id, status` (`resolved`/`acked`) | a pushed alert is over, or was acknowledged on some device: the app removes its notification |
@@ -875,11 +876,15 @@ nothing in a request chooses what runs:
 | `updates_check` | runs the agent's cron job `arch-updates` now (its card comes as usual) | `started`; `job` |
 | `water_level` | runs the cron job `balaton-water` now | `started`; `job` |
 | `reboot` | the machine reboots ten seconds later (a transient timer), so the answer still reaches the app; the queue waits (should the machine not go down, it goes on after 3 minutes); asked again, the first one stands | `ok`; `in_s`, `already`, `boot_id`, `stopped_run` |
+| `poweroff` | *(W2, API 34)* the machine powers off ten seconds later, as the reboot does (the helper's `host.poweroff`, delve-infra D-70); first the waker's follow-ups stop (see "Waking the machine"); then the push `system` `power` | `ok`; those of `reboot`, `wake_cancel` (`ok`/`failed`; null without a waker), `cancelled` |
 
-`hermes_restart` and `reboot` end an active run: without `force` they answer 409
-`run_active`, with it the run is stopped first. The cleanup and the reboot are refused
-while pacman holds its lock (409 `busy`). One action of a name runs at a time (409
-`in_progress`); `running` says so. What each did last is kept (`system_state['actions']`)
+`hermes_restart`, `reboot` and `poweroff` end an active run: without `force` they answer
+409 `run_active`, with it the run is stopped first. The cleanup, the reboot and the
+power-off are refused while pacman holds its lock (409 `busy`); the reboot and the
+power-off while the other one's timer waits (409 `going_down`, with the helper's "a reboot
+is on its way" / "a power-off is on its way"). The queue stays held while either is on its
+way; asked again, the wait starts over and gives back what the queue was before the first
+ask. One action of a name runs at a time (409 `in_progress`); `running` says so. What each did last is kept (`system_state['actions']`)
 with the device that asked and, when it failed, the helper's message. Each one done or
 failed is a timeline row `action` - a refusal is not, as nothing happened. The hub event
 `actions.updated` (`{name, updated_at}`) names the action whose row changed.
@@ -887,8 +892,9 @@ failed is a timeline row `action` - a refusal is not, as nothing happened. The h
 **After a boot** the backend waits until llama-server (unless it was stopped on purpose)
 and Hermes answer, at most `DELVE_BOOT_REPORT_WAIT_S` (180 s; `0`: no report), then writes
 a `boot_report` row - when each answered, counted from the boot, the units failed by
-then, and the device that asked for the reboot if one did in the ten minutes before it -
-and pushes it (`system`, `event` `boot`, to devices with `notify.system`). Once per boot
+then, and the device that asked for the reboot if one did in the ten minutes before it,
+else the time of the waker's last wake if it was sent in those ten minutes ("woken
+remotely at 08:12"; W2, API 34) - and pushes it (`system`, `event` `boot`, to devices with `notify.system`). Once per boot
 (`system_state['boot_report']`), and only for a boot at most 15 minutes old when the
 backend starts: later it is the backend restarting, not the machine.
 
@@ -904,6 +910,21 @@ more) - both or neither; a wrong value stops the service at start. `GET /api/v1/
 answers app devices with `{url, token}` (`Cache-Control: no-store`), or 404
 `not_configured` - the app then forgets what it kept. The app asks the device itself
 (`POST <url>/api/v1/wake`) when the machine no longer answers.
+
+*(W2, API 34.)* The backend asks the waker twice itself, with the same two values and 3 s
+for the whole request. Before a power-off, `POST <url>/api/v1/wake/cancel`: a wake sends
+once more 20, 60 and 120 s later (delve-infra D-69), and one of those would start a
+machine powered off in the meantime; without an answer the power-off goes on, its row
+warns (`wake_cancel: "failed"`). After a boot, `GET <url>/api/v1/wake`: the last wake's
+time (`last_wake_at`) and `by` (the `Tailscale-User-Login` - one per person, not per
+device, so the row says "woken remotely") go into the boot report. The machine must reach
+the waker's tailnet name (MagicDNS) for both.
+
+**The phones learn when the machine goes down** (the push `system` `power`): at once when
+the power-off is asked here, and when the system powers off from elsewhere - its menu, its
+button - while the backend stops: `systemctl list-jobs` holding `poweroff.target` or
+`halt.target` and no reboot (no privilege needed), then one push, sent before the push
+queue closes, within 2 s. A backend restart or a reboot sends nothing.
 
 ### Alerts
 

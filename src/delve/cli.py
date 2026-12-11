@@ -63,6 +63,7 @@ HELPER_VERBS = (
     "pacman.cache_status",
     "pacman.cache_clean",
     "host.reboot",
+    "host.poweroff",
 )
 ARG_VERBS = ("agent.cron.pause", "agent.cron.resume", "agent.cron.run", "llama.select",
              "journal.tail", "pacman.log")  # fmt: skip
@@ -318,7 +319,7 @@ async def _helper(verb: str, arg: str | None = None) -> int:
 
     path = Path(os.environ.get("DELVE_HELPER_SOCKET", "/run/delve-helper.sock"))
     timeout = CONTROL_TIMEOUT_S if verb in ("llama.start", "llama.stop") else STATUS_TIMEOUT_S
-    if verb in ("hermes.restart", "smart.refresh", "host.reboot"):
+    if verb in ("hermes.restart", "smart.refresh", "host.reboot", "host.poweroff"):
         timeout = CONTROL_TIMEOUT_S
     elif verb == "pacman.cache_clean":
         timeout = CACHE_TIMEOUT_S
