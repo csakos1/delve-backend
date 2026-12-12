@@ -265,6 +265,7 @@ class Parts:
     presets: dict[str, Any] | None = None  # the helper's llama.models, None: not known
     switch: dict[str, Any] | None = None
     cpu_temp: float | None = None  # C4: the helper's host.status (hwmon), None: not known
+    booted_at: int | None = None  # J1: the helper's host.status (unix seconds)
 
 
 def system_out(p: Parts) -> dict[str, Any]:
@@ -325,6 +326,9 @@ def system_out(p: Parts) -> dict[str, Any]:
         "gpus": [gpu_out(g) for g in p.gpus] if p.gpus is not None else None,
         # C4 (API 32): the CPU's temperature from hwmon; null without a known sensor
         "cpu": {"temp_c": p.cpu_temp},
+        # J1 (API 35): when the machine booted (the app's "On · 3 h 12 min"); null when
+        # the helper did not say
+        "host": {"booted_at": _iso_unix(p.booted_at)},
     }
 
 
@@ -592,6 +596,9 @@ class SystemService:
             temp = host.get("cpu_temp_c") if isinstance(host, dict) else None
             if isinstance(temp, int | float) and not isinstance(temp, bool):
                 p.cpu_temp = float(temp)
+            booted = host.get("booted_at") if isinstance(host, dict) else None
+            if isinstance(booted, int) and not isinstance(booted, bool) and booted > 0:
+                p.booted_at = booted
 
         await asyncio.gather(llama_part(), hermes_part(), helper_part(), self._db_part(p))
         p.known_slots = self._known_slots

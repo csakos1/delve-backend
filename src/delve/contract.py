@@ -31,6 +31,8 @@ from delve.db.models import (
     NewsItem,
     NewsSource,
     NewsTopic,
+    Note,
+    NoteFolder,
     Run,
     Schedule,
     TimelineEvent,
@@ -60,6 +62,7 @@ from delve.news import other_out as news_other_out
 from delve.news import settings_out as news_settings_out
 from delve.news import source_out as news_source_out
 from delve.news import topic_out as news_topic_out
+from delve.notes import DEFAULT_FOLDER_ID, folder_out, folder_stat_out, note_out
 from delve.persona import Persona, Section, Topic, persona_out, section_out, topic_out
 from delve.schedules import schedule_out, schedule_run_out
 from delve.screen import parse_context
@@ -316,6 +319,7 @@ def shapes() -> dict[str, Any]:
         # and use when the machine does not answer; 404 not_configured without one
         "wake": _keys(wake_out("https://w.example", "t")),
         **_alert_shapes(),
+        **_notes_shapes(),
         "stats_gpu": {
             **_keys({"index": 0, "name": "n"}),
             "power": "stats_series",
@@ -483,6 +487,64 @@ def _action_shapes() -> dict[str, Any]:
         # pacman_cache: what paccache -rk2 would remove now; keep: versions kept per
         # package; busy: pacman runs (the cleanup would be refused)
         "action_preview": _keys({"packages": 0, "bytes": 0, "keep": 2, "busy": False}),
+    }
+
+
+_NOTE_IN = (
+    "id", "folder_id", "title", "body", "done", "pinned", "position", "created_at",
+    "updated_at", "trashed_at", "purged", "base_body_rev",
+)  # fmt: skip
+
+
+def _notes_shapes() -> dict[str, Any]:
+    """J1 (API 35). GET /api/v1/notes/changes?since=&limit= -> notes_changes: the folders
+    and notes changed after `since` (a seq; 0: everything live), in their order; seq: the
+    cursor for the next call; more: call again at once; reset: the cursor was too old,
+    this is everything again (drop what is not in it). POST /api/v1/notes/changes
+    {folders: [note_folder_in], notes: [note_in]} (at most 200 each) -> notes_upload: the
+    server's rows for them, conflict copies included (conflicts: their ids); 413
+    note_too_large (100 KB), 400 invalid_kind | invalid_name | too_many. POST /api/v1/notes
+    note_new -> note (201 made, 200 already there: idempotent by id). GET
+    /api/v1/notes/folders -> notes_folders: the live folders, the default one first.
+    kind: notes | checklist; by: the device's name, "agent" or "cleanup"; a body is a
+    Markdown subset (`- [ ] ` / `- [x] ` lines are items); a note's fields follow its
+    updated_at (the last write wins), its body its body_rev (base_body_rev: the body_rev
+    the client's body started from; another one leaves a conflict copy); trashed_at: in
+    the Trash; purged: gone for good (title and body empty); deleted: a folder's
+    tombstone. The default folder's id is 00000000-0000-0000-0000-000000000001."""
+    folder = NoteFolder(
+        id=DEFAULT_FOLDER_ID, name="n", kind="notes", position=0, is_default=True, rev=1,
+        seq=1, updated_at=_T, updated_by="d",
+    )  # fmt: skip
+    note = Note(
+        id=uuid.UUID(int=3), folder_id=DEFAULT_FOLDER_ID, title="t", body="b", done=False,
+        pinned=False, position=0, rev=1, body_rev=1, seq=1, created_at=_T, updated_at=_T,
+        updated_by="d", purged=False,
+    )  # fmt: skip
+    return {
+        "notes_changes": {
+            "folders": "note_folder[]",
+            "notes": "note[]",
+            "seq": True,
+            "more": True,
+            "reset": True,
+        },
+        "notes_upload": {
+            "folders": "note_folder[]",
+            "notes": "note[]",
+            "conflicts": "string[]",
+            "seq": True,
+        },
+        "notes_folders": {"data": "note_folder_stat[]", "seq": True, "updated_at": True},
+        "note_folder": _keys(folder_out(folder)),
+        # open: a checklist folder's tasks not done, a notes folder's unchecked items
+        "note_folder_stat": _keys(folder_stat_out(folder, 0, 0)),
+        "note": _keys(note_out(note)),
+        "note_folder_in": _keys(
+            {"id": 1, "name": 1, "kind": 1, "position": 1, "updated_at": 1, "deleted": 1}
+        ),
+        "note_in": _keys(dict.fromkeys(_NOTE_IN, 1)),
+        "note_new": _keys({"id": 1, "body": 1, "title": 1, "folder_id": 1, "created_at": 1}),
     }
 
 

@@ -54,6 +54,7 @@ fixtures) lives in [`delve-infra`](https://github.com/csakos1/delve-infra).
 | 30 | Quick actions and the report after a boot (C4, API 32): `GET /api/v1/actions`, `POST /api/v1/actions/{name}` - Hermes restart, SMART now, the package cache cleanup with its dry run, the update check and the water level now, the reboot (`force` ends an active run, the queue waits; refused while pacman runs) - through the helper's fixed verbs (delve-infra D-68), each one a timeline row (`action`); after a boot a `boot_report` row and the push `system` `boot`; the CPU's temperature in `/system`; `must` in the News sections | done |
 | 31 | Waking the machine (W1, API 33): `GET /api/v1/wake` hands the app the waking device's tailnet address and token (`DELVE_WAKE_URL`, `DELVE_WAKE_TOKEN`; delve-infra D-69), for when the machine and the backend are off | done |
 | 32 | The machine on and off (W2, API 34): the action `poweroff` - the helper's `host.poweroff` (delve-infra D-70), the waker's follow-ups stopped first, refused while a reboot is on its way and the other way round (409 `going_down`); the data push `system` `power` to the phones, also when the system powers off from elsewhere; the boot report says when the machine was woken (N1071) | done |
+| 33 | Notes (J1, API 35): folders (notes \| checklist, one default "Notes") and notes the phone, the desktop app and the agent share - the clients' sync (`GET/POST /api/v1/notes/changes`, one sequence for both tables, `notes.updated`), the fields by the last write, the body by its revision with a conflict copy, the Trash purged after 30 days; one note in one call for the assistant (`POST /api/v1/notes`), the folders with their counts; the live notes mirrored for the agent (`/var/lib/delve-notes`), the agent's notes tool's `notes.jsonl` applied (create, append, check, move); `/system` `host.booted_at`; migration 0023 | done |
 
 ## Development
 
@@ -199,6 +200,10 @@ the desktop agent's instead.
 | `PUT` | `/api/v1/persona/profile` | `{sections: [{title, text, general?}]}` (at most 12, a text of at most 4000 characters) replaces the core → `persona`; 503 `persona_no_store`, `persona_not_writable` |
 | `PUT` | `/api/v1/persona/topics/{name}` | `{title, summary?, text, general?}` creates or replaces a topic file (`name`: lowercase letters, digits, `-`) → `persona`; 409 `too_many_topics` |
 | `DELETE` | `/api/v1/persona/topics/{name}` | → `persona`; 404 `topic_not_found` |
+| `GET` | `/api/v1/notes/changes?since=&limit=` | API 35: `notes_changes` `{folders, notes, seq, more, reset}`: what changed after the cursor `since`, in its order (pages of `limit`, 1-500); `since` 0 or a cursor older than the newest deleted row (`reset`): every live row at once; see "Notes" |
+| `POST` | `/api/v1/notes/changes` | API 35: `{folders: [note_folder_in], notes: [note_in]}` (at most 200 each) → `notes_upload` `{folders, notes, conflicts, seq}`: the server's rows for them and the conflict copies' ids; 413 `note_too_large` (100 KB), 400 `invalid_kind`, `invalid_name`, `too_many` |
+| `POST` | `/api/v1/notes` | API 35: `{id, body, title?, folder_id?, created_at?}` → 201 `note` (made), 200 (a note of that id is there: the same request again); no or an unknown folder: the default one |
+| `GET` | `/api/v1/notes/folders` | API 35: `notes_folders` `{data: [note_folder_stat], seq, updated_at}`: the live folders, the default one first, each with `notes` and `open` |
 | `GET` | `/api/v1/news` | `news_digest`: the Dashboard's News block; see "News" |
 | `GET` | `/api/v1/news/items?topic=&saved=&weekly=&min_score=&before=&limit=` | `{data: [news_item], next_before}`: the lead stories, newest first; `saved=true`: the saved ones; `weekly=true`: the best unopened ones of the last 7 days (one page, best first); `min_score` (0-9): only the stories scored that much (unscored ones are left out; the app asks for 5) |
 | `GET` | `/api/v1/news/sections` | `{data: [news_section]}` (API 17): the News page's All view - each enabled topic in its order (`topic`, `name`), of its stories scored 5 or more `count` (last 24 hours), `week` (last 7 days), `new` (unread, last 24 hours; API 18), `must` (scored 9, last 24 hours; API 32) and `top` (the best 3 of the last 24 hours, read ones too) |
@@ -351,6 +356,7 @@ is released) is one object:
 | `queue` | `{active, queued}` runs |
 | `gpus` | `[{index, name, temp_c, mem_used_mib, mem_total_mib, util_pct, power_w, power_limit_w}]` from `nvidia-smi`, `null` without the helper; a value the driver does not report is `null` |
 | `cpu` | `{temp_c}`: the CPU's temperature from the helper's `host.status` (hwmon: k10temp's Tdie or Tctl, coretemp's package; API 32), `null` without a known sensor or the helper |
+| `host` | `{booted_at}`: when the machine booted, from the helper's `host.status` (the app's "On · 3 h 12 min"; API 35), `null` when it did not say |
 
 The unit has no capabilities, no devices and its own user namespace, so the unit states,
 `nvidia-smi` and starting/stopping llama-server go through the privileged helper of
@@ -1007,6 +1013,66 @@ General chat, which goes to a cloud model. What is not marked never leaves this 
 
 The files can also be edited by hand (as `delve`, or with `sudo`); the backend reads them
 when a chat starts. Nothing of the profile is logged.
+
+### Notes
+
+What the user writes down (J1, API 35). The phone keeps its notes itself and works
+without the machine; the backend is where the copies meet - the phone, the desktop app and
+the agent see the same ones. The General chats' cloud models never do.
+
+`note_folder`: `id` (the clients make UUIDv7s; the default folder, "Notes", is
+`00000000-0000-0000-0000-000000000001` everywhere - renamed, never deleted), `name`,
+`kind` (`notes`, or `checklist`: every note of it is a task with `done`), `position`,
+`is_default`, `rev`, `seq`, `updated_at`, `by`, `deleted`. `note`: `id`, `folder_id`,
+`title`, `body` (a Markdown subset: `- [ ] ` / `- [x] ` lines are checklist items,
+everything else plain text; at most 100 KB), `done`, `pinned`, `position`, `rev`,
+`body_rev`, `seq`, `created_at`, `updated_at`, `by` (the device's name, `agent` or
+`cleanup`), `trashed_at` (in the Trash), `purged` (gone for good: title and body empty).
+
+**Syncing.** Every change takes the next value of one sequence shared by both tables; a
+client keeps the `seq` of its last download and asks for what came after it
+(`GET /notes/changes?since=`), on `notes.updated` and when it connects. Writes go one at a
+time, so the cursor never skips a change. A first download (`since=0`) and one from a
+cursor older than the newest deleted row (`reset: true`: drop what is not in it) come in
+one answer; the others in pages (`more`). An upload (`POST /notes/changes`) sends whole
+rows: the fields - folder, title, done, pinned, position, `trashed_at` - follow the
+client's `updated_at` (the last write wins; a clock more than a minute ahead counts as
+now); the body follows `body_rev`: `base_body_rev` is the revision the client's body
+started from - the server's current one replaces the body, an older one leaves the
+server's body and makes the upload a **conflict copy** in the same folder ("Lola
+(conflict · pixel 14:32)", its id in `conflicts`). A folder uploaded with `deleted` gives
+its notes to the default folder. `purged` in an upload empties the note for good.
+
+**The Trash.** A note in the Trash (`trashed_at`) is purged after 30 days
+(`DELVE_NOTES_TRASH_DAYS`); a purged note's row and a deleted folder (once empty) are
+deleted after 90 (`DELVE_NOTES_KEEP_DAYS`), which moves the floor (`notes.floor` in
+`system_state`) older cursors start over from.
+
+**One note in one call.** `POST /notes` `{id, body, title?, folder_id?}`: the assistant's
+Send held (the phone makes the id, so a second try is harmless - 200 with the note as it
+is).
+
+**The agent.** The live notes (not the Trash) are mirrored into `DELVE_NOTES_DIR`
+(`/var/lib/delve-notes`, 2750 `delve:agent` from delve-infra D-71), two seconds after a
+change: `folders.md` - every folder with its id, kind and notes (title or first line, the
+file) - and `notes/<id>.md`, a front matter (`id`, `title`, `folder`, `folder_id`, `kind`,
+`done`, `pinned`, `updated`, `by`) and the body. Without the directory there is no mirror.
+The agent's `notes` tool (agentcards, delve-infra) reads them and appends what it does to
+`notes.jsonl` in the card directory (`DELVE_NOTES_EVENTS_PATH`,
+`/run/delve/cards/notes.jsonl`, read every 2 s): one JSON line each,
+`{v: 1, id: <32 hex>, ts, op, note_id, …}` -
+
+| `op` | Fields | What it does |
+|---|---|---|
+| `create` | `folder_id` (null: the default folder), `title`, `body` | a new note (the tool makes `note_id`) |
+| `append` | `text` and / or `items` (at most 50) | the text, then `- [ ] item` lines, at the end of the body |
+| `check` | `item` (its text; accents and case aside, else the one item that contains it) and / or `line` (its index), `checked` (default true); neither: the note's own `done` | ticks or unticks an item, or a task |
+| `move` | `folder_id` | into another live folder |
+
+Never a delete, never a rewrite of what is there, never a folder. Each line is applied
+once (`note_agent_events` keeps its id, 90 days); what cannot be done (no such note, no
+such item, a note in the Trash, too large) is logged and skipped. The agent's changes
+carry `by: agent`.
 
 ### News
 

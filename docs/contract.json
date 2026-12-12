@@ -1,5 +1,5 @@
 {
-  "api_revision": 34,
+  "api_revision": 35,
   "rest": [
     {
       "method": "GET",
@@ -307,6 +307,29 @@
       "query": []
     },
     {
+      "method": "POST",
+      "path": "/api/v1/notes",
+      "query": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/notes/changes",
+      "query": [
+        "limit",
+        "since"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/notes/changes",
+      "query": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/notes/folders",
+      "query": []
+    },
+    {
       "method": "GET",
       "path": "/api/v1/persona",
       "query": []
@@ -605,6 +628,9 @@
         "since": true,
         "status": true,
         "version": true
+      },
+      "host": {
+        "booted_at": true
       },
       "llama": {
         "ctx": true,
@@ -1343,6 +1369,96 @@
       "started_at": true,
       "target": true
     },
+    "notes_changes": {
+      "folders": "note_folder[]",
+      "notes": "note[]",
+      "seq": true,
+      "more": true,
+      "reset": true
+    },
+    "notes_upload": {
+      "folders": "note_folder[]",
+      "notes": "note[]",
+      "conflicts": "string[]",
+      "seq": true
+    },
+    "notes_folders": {
+      "data": "note_folder_stat[]",
+      "seq": true,
+      "updated_at": true
+    },
+    "note_folder": {
+      "by": true,
+      "deleted": true,
+      "id": true,
+      "is_default": true,
+      "kind": true,
+      "name": true,
+      "position": true,
+      "rev": true,
+      "seq": true,
+      "updated_at": true
+    },
+    "note_folder_stat": {
+      "by": true,
+      "deleted": true,
+      "id": true,
+      "is_default": true,
+      "kind": true,
+      "name": true,
+      "notes": true,
+      "open": true,
+      "position": true,
+      "rev": true,
+      "seq": true,
+      "updated_at": true
+    },
+    "note": {
+      "body": true,
+      "body_rev": true,
+      "by": true,
+      "created_at": true,
+      "done": true,
+      "folder_id": true,
+      "id": true,
+      "pinned": true,
+      "position": true,
+      "purged": true,
+      "rev": true,
+      "seq": true,
+      "title": true,
+      "trashed_at": true,
+      "updated_at": true
+    },
+    "note_folder_in": {
+      "deleted": true,
+      "id": true,
+      "kind": true,
+      "name": true,
+      "position": true,
+      "updated_at": true
+    },
+    "note_in": {
+      "base_body_rev": true,
+      "body": true,
+      "created_at": true,
+      "done": true,
+      "folder_id": true,
+      "id": true,
+      "pinned": true,
+      "position": true,
+      "purged": true,
+      "title": true,
+      "trashed_at": true,
+      "updated_at": true
+    },
+    "note_new": {
+      "body": true,
+      "created_at": true,
+      "folder_id": true,
+      "id": true,
+      "title": true
+    },
     "stats_gpu": {
       "index": true,
       "name": true,
@@ -1547,6 +1663,11 @@
         "texts",
         "updated_at"
       ],
+      "notes.updated": [
+        "by",
+        "seq",
+        "updated_at"
+      ],
       "reasoning.final": [
         "conversation_id",
         "message_id",
@@ -1607,6 +1728,7 @@
         "gpus",
         "helper",
         "hermes",
+        "host",
         "llama",
         "queue"
       ],

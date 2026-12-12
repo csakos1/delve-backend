@@ -742,3 +742,84 @@ class Alert(Base):
         ),
         Index(None, "state", "started_at"),
     )
+
+
+class NoteFolder(Base):
+    """A folder of notes (J1, `delve.notes`): `kind` notes | checklist (every note of a
+    checklist folder is a task). One default folder ("Notes", a fixed id every client
+    knows): renamed, never deleted. `updated_at` is the client's clock (the last write
+    wins); `rev` counts the server's changes, `seq` is the change's place in `note_seq`
+    (shared with `notes`); `deleted_at`: a tombstone."""
+
+    __tablename__ = "note_folders"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'notes'"))
+    position: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    rev: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    updated_by: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    deleted_at: Mapped[datetime | None] = mapped_column(TZ)
+    created_at: Mapped[datetime] = _now()
+
+    __table_args__ = (
+        CheckConstraint("kind IN ('notes','checklist')", name="kind"),
+        Index(
+            "uq_note_folders_default",
+            "is_default",
+            unique=True,
+            postgresql_where=text("is_default"),
+        ),
+        Index(None, "seq"),
+    )
+
+
+class Note(Base):
+    """One note (J1): `body` is a Markdown subset - `- [ ] ` / `- [x] ` lines are checklist
+    items, everything else plain text; at most 100 KB. `done`: a task's check in a
+    checklist folder. Fields (folder, title, done, pinned, position, trash) follow the
+    client's `updated_at`; the body follows `body_rev` - an upload that did not start from
+    the server's body leaves a conflict copy instead. `trashed_at`: in the Trash (purged
+    after 30 days); `purged`: gone for good, title and body emptied, kept as a tombstone."""
+
+    __tablename__ = "notes"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    folder_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("note_folders.id"), nullable=False
+    )
+    title: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    body: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    done: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    pinned: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    position: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    rev: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    body_rev: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(TZ, nullable=False)
+    # the device's name, or "agent"
+    updated_by: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    trashed_at: Mapped[datetime | None] = mapped_column(TZ)
+    purged: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+
+    __table_args__ = (Index(None, "seq"), Index(None, "folder_id"))
+
+
+class NoteAgentEvent(Base):
+    """A line of the agent's `notes.jsonl` already applied (J1): its id, so a file read
+    again from the start (rotation, replacement) changes nothing twice. `result`: ok, or
+    why it was skipped."""
+
+    __tablename__ = "note_agent_events"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    op: Mapped[str] = mapped_column(Text, nullable=False)
+    note_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    result: Mapped[str] = mapped_column(Text, nullable=False)
+    at: Mapped[datetime] = _now()
+
+    __table_args__ = (Index(None, "at"),)

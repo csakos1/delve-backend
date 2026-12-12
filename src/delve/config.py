@@ -93,6 +93,27 @@ class Settings(BaseSettings):
     persona_dir: Path = Field(
         default=Path("/var/lib/delve-persona"), validation_alias=_env("DELVE_PERSONA_DIR")
     )
+    # J1: Notes. The backend mirrors the live notes into notes_dir for the agent to read
+    # (2750 delve:agent, delve-infra D-71; no directory: no mirror); the agent's notes tool
+    # appends its changes to notes.jsonl in the card directory's read-only mount. poll_s 0:
+    # no polling, no mirror, no cleanup (the tests drive them). Trash: purged after
+    # trash_days; a purged note's tombstone and a deleted folder go after keep_days.
+    notes_dir: Path = Field(
+        default=Path("/var/lib/delve-notes"), validation_alias=_env("DELVE_NOTES_DIR")
+    )
+    notes_events_path: Path = Field(
+        default=Path("/run/delve/cards/notes.jsonl"),
+        validation_alias=_env("DELVE_NOTES_EVENTS_PATH"),
+    )
+    notes_poll_s: Annotated[float, Field(ge=0, le=3600)] = Field(
+        default=2.0, validation_alias=_env("DELVE_NOTES_POLL_S")
+    )
+    notes_trash_days: Annotated[int, Field(ge=1, le=3650)] = Field(
+        default=30, validation_alias=_env("DELVE_NOTES_TRASH_DAYS")
+    )
+    notes_keep_days: Annotated[int, Field(ge=1, le=3650)] = Field(
+        default=90, validation_alias=_env("DELVE_NOTES_KEEP_DAYS")
+    )
 
     # --- HTTP server ---
     # B3: privileged helper (delve-infra bin/delve-helper, delve-helper.socket)

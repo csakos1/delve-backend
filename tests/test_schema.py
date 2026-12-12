@@ -40,6 +40,9 @@ EXPECTED_TABLES = {
     "inbox_done",  # I0
     "timeline_events",  # C2
     "alerts",  # C3
+    "note_folders",  # J1
+    "notes",
+    "note_agent_events",
 }
 
 

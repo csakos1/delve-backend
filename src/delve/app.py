@@ -26,6 +26,7 @@ from delve.api import jobs as jobs_api
 from delve.api import machine as machine_api
 from delve.api import mirror as mirror_api
 from delve.api import news as news_api
+from delve.api import notes as notes_api
 from delve.api import persona as persona_api
 from delve.api import schedules as schedules_api
 from delve.api import stats as stats_api
@@ -48,6 +49,7 @@ from delve.llama import LlamaClient
 from delve.machine import MachineService
 from delve.mirror import MirrorService
 from delve.news import NewsService
+from delve.notes import NotesService
 from delve.persona import PersonaStore
 from delve.push import Presence, build_push
 from delve.runs.approvals import ApprovalService
@@ -203,6 +205,16 @@ def create_app(
         )
         app.state.news = news
         app.state.inbox = InboxService(sessionmaker, hub, switch=lambda: system.switch)
+        notes = NotesService(
+            sessionmaker,
+            hub,
+            mirror_dir=settings.notes_dir,
+            events_path=settings.notes_events_path,
+            poll_s=settings.notes_poll_s,
+            trash_days=settings.notes_trash_days,
+            keep_days=settings.notes_keep_days,
+        )
+        app.state.notes = notes
         jobs = JobsService(sessionmaker, hub, push=push.terminal)
         app.state.jobs = jobs
         timeline = TimelineService(
@@ -275,6 +287,7 @@ def create_app(
             await attachments.start()
             await watches.start()
             await news.start()
+            await notes.start()
             await jobs.start()
             await machine.start()
             await timeline.start()
@@ -302,6 +315,7 @@ def create_app(
             await timeline.close()
             await machine.close()
             await jobs.close()
+            await notes.close()
             await news.close()
             await watches.close()
             await attachments.close()
@@ -349,6 +363,7 @@ def create_app(
     app.include_router(watches_api.router)
     app.include_router(mirror_api.router)
     app.include_router(persona_api.router)
+    app.include_router(notes_api.router)
     app.include_router(news_api.router)
     app.include_router(inbox_api.router)
     app.include_router(jobs_api.router)
