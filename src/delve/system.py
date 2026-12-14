@@ -215,10 +215,15 @@ def _preset(listing: dict[str, Any] | None, name: str | None) -> dict[str, Any] 
 
 def loaded_label(props: Props | None, listing: dict[str, Any] | None) -> tuple[str, str | None]:
     """(name, quant) of the loaded model: the active preset's label when the loaded file is
-    that preset's file, otherwise what the file name says."""
+    that preset's file, otherwise what the file name says. Strata names its model by an
+    alias of its own, never the file: for an active Strata preset its label stands."""
     assert props is not None  # noqa: S101
     row = _preset(listing, listing.get("active") if listing else None)
-    if row and row.get("label") and row.get("file") and row["file"] == props.file:
+    if (
+        row
+        and row.get("label")
+        and (row.get("engine") == "strata" or (row.get("file") and row["file"] == props.file))
+    ):
         return str(row["label"]), props.quant
     return props.model, props.quant
 

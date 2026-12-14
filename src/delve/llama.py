@@ -4,10 +4,18 @@ The backend never controls generation through this; it samples the slot to measu
 context fill, reads the Prometheus counters for per-run throughput (plan 6.13) and shows
 the model and its state in the system view (B3). Starting and stopping the server goes
 through the privileged helper (`delve.system`).
+
+A Strata preset (delve-infra D-72) is served on the same port by Strata, which answers
+these endpoints in its own shape: `/slots` has no task id and counts the prompt only, and
+`/metrics` is JSON (the request in flight under `live`, running sums under `totals`). The
+slot and the counters are then made from that JSON, so the meter and the throughput see
+what llama-server would have said.
 """
 
 from __future__ import annotations
 
+import contextlib
+import json
 import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -106,8 +114,79 @@ class Props:
         )
 
 
+def _num(value: Any) -> float | None:
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def strata_counters(data: Any) -> dict[str, float]:
+    """Strata's `/metrics` JSON -> the llama-server counters `throughput` uses. Its
+    `totals.prompt_tokens` includes what was reused from its conversation cache; what was
+    read, as llama-server counts it, is that minus `totals.reused`."""
+    totals = data.get("totals") if isinstance(data, dict) else None
+    if not isinstance(totals, dict):
+        return {}
+    prompt, reused = _num(totals.get("prompt_tokens")), _num(totals.get("reused"))
+    prompt_ms, output = _num(totals.get("prompt_ms")), _num(totals.get("output_tokens"))
+    decode_ms = _num(totals.get("decode_ms"))
+    out: dict[str, float] = {}
+    if prompt is not None:
+        out["prompt_tokens_total"] = max(0.0, prompt - (reused or 0.0))
+    if prompt_ms is not None:
+        out["prompt_seconds_total"] = prompt_ms / 1000
+    if output is not None:
+        out["tokens_predicted_total"] = output
+    if decode_ms is not None:
+        out["tokens_predicted_seconds_total"] = decode_ms / 1000
+    return out
+
+
+def strata_slot(raw: dict[str, Any], metrics: dict[str, Any]) -> Slot:
+    """A Strata slot from its `/metrics`: the finished-request counter numbers the calls
+    (the one in flight is the next), and the context is the prompt plus what was
+    generated - what llama-server's slot counts. Idle, it is the last request's."""
+    totals = metrics["totals"]
+    done = _num(totals.get("requests")) if isinstance(totals, dict) else None
+    if done is None:
+        raise KeyError("totals.requests")
+    live_raw = metrics.get("live")
+    live: dict[str, Any] = live_raw if isinstance(live_raw, dict) else {}
+    state = live.get("state")
+    processing = state != "idle" if isinstance(state, str) else bool(raw.get("is_processing"))
+    if processing:
+        generated = int(_num(live.get("generated")) or 0)
+        tokens = int(_num(live.get("prompt_tokens")) or _num(raw.get("n_prompt_tokens")) or 0)
+        tokens += generated
+    else:
+        generated = 0
+        done_requests = [r for r in metrics.get("requests") or [] if isinstance(r, dict)]
+        last = max(done_requests, key=lambda r: _num(r.get("time")) or 0.0, default=None)
+        if last is not None:
+            prompt = _num(last.get("prompt_total")) or _num(last.get("prompt_tokens")) or 0.0
+            tokens = int(prompt + (_num(last.get("output_tokens")) or 0.0))
+        else:
+            tokens = int(_num(raw.get("n_prompt_tokens")) or 0)
+    engine_raw = metrics.get("engine")
+    engine: dict[str, Any] = engine_raw if isinstance(engine_raw, dict) else {}
+    n_ctx = _num(raw.get("n_ctx")) or _num(engine.get("max_context")) or 0.0
+    return Slot(
+        task=int(done) + (1 if processing else 0),
+        processing=processing,
+        tokens=tokens,
+        decoded=generated,
+        n_ctx=int(n_ctx),
+    )
+
+
 def parse_metrics(text: str) -> dict[str, float]:
-    """`llamacpp:<name> <value>` lines -> {name: value}; comments and labels skipped."""
+    """`llamacpp:<name> <value>` lines -> {name: value}; comments and labels skipped.
+    Strata's JSON is turned into the same names (`strata_counters`)."""
+    if text.lstrip().startswith("{"):
+        try:
+            return strata_counters(json.loads(text))
+        except ValueError:
+            return {}
     out: dict[str, float] = {}
     for line in text.splitlines():
         if not line.startswith(METRIC_PREFIX):
@@ -147,24 +226,39 @@ class LlamaClient:
         return r
 
     async def slot(self) -> Slot:
-        """Slot 0 (llama runs with `-np 1`)."""
+        """Slot 0 (llama runs with `-np 1`). A slot without a task id is Strata's: it is
+        made from Strata's `/metrics` (`strata_slot`)."""
         r = await self._get("/slots")
         try:
-            data = r.json()
-            return Slot.parse(data[0])
+            raw = r.json()[0]
+            if isinstance(raw, dict) and "id_task" not in raw:
+                return strata_slot(raw, await self._metrics_json())
+            return Slot.parse(raw)
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise LlamaUnavailable(f"/slots: unexpected body ({type(exc).__name__})") from exc
+
+    async def _metrics_json(self) -> dict[str, Any]:
+        data = (await self._get("/metrics")).json()
+        if not isinstance(data, dict):
+            raise TypeError("metrics")
+        return data
 
     async def metrics(self) -> dict[str, float]:
         return parse_metrics((await self._get("/metrics")).text)
 
     async def health(self) -> bool:
-        """True once the model is loaded; False while it loads (503)."""
+        """True once the model is loaded; False while it loads (503, or Strata's
+        `"loaded": false`)."""
         try:
             r = await self._http.get("/health")
         except httpx.HTTPError as exc:
             raise LlamaUnavailable(f"/health: {type(exc).__name__}") from exc
         if r.status_code == 200:
+            # Strata names it in its answer (its port opens only after loading, so far)
+            with contextlib.suppress(ValueError):
+                body = r.json()
+                if isinstance(body, dict) and body.get("loaded") is False:
+                    return False
             return True
         if r.status_code == 503:
             return False

@@ -1,5 +1,5 @@
 """In-process fake of llama-server's `/slots`, `/metrics`, `/health`, `/props` and the
-chat completion the watchers' judge uses."""
+chat completion the watchers' judge uses - or of Strata's answers on the same port."""
 
 from __future__ import annotations
 
@@ -33,6 +33,10 @@ class FakeLlama:
             {"match": True, "reason": "Megfelel."}
         )
         self.chat_status = 200
+        # Strata on the same port (delve-infra D-72): `/metrics` answers this JSON and
+        # `/slots` this slot without a task id; None: llama-server
+        self.strata: dict[str, Any] | None = None
+        self.strata_slot: dict[str, Any] = load_json("strata/slots-idle.json")[0]
         self.app = self._build()
 
     def set(self, *, task: int, processing: bool, tokens: int, decoded: int = 0) -> None:
@@ -57,10 +61,14 @@ class FakeLlama:
             fake.slot_reads += 1
             if fake.down:
                 return JSONResponse({"error": "down"}, status_code=503)
+            if fake.strata is not None:
+                return JSONResponse([fake.strata_slot])
             return JSONResponse([fake.slot])
 
         @app.get("/health")
         async def health() -> Response:
+            if fake.health == "unloaded":  # 200, but the body says the model is not in yet
+                return JSONResponse({"status": "ok", "loaded": False, "service": "strata"})
             code = {"ok": 200, "loading": 503}.get(fake.health, 500)
             return JSONResponse({"status": fake.health}, status_code=code)
 
@@ -92,6 +100,8 @@ class FakeLlama:
         async def metrics() -> Response:
             if fake.down:
                 return PlainTextResponse("down", status_code=503)
+            if fake.strata is not None:
+                return JSONResponse(fake.strata)
             lines = []
             for k, v in fake.counters.items():
                 lines += [f"# TYPE llamacpp:{k} counter", f"llamacpp:{k} {v}"]
