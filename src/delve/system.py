@@ -182,6 +182,10 @@ def hermes_state(ok: bool | None, detail: dict[str, Any] | None) -> str:
     return "ok" if detail.get("status") == "ok" else "degraded"
 
 
+# engines that serve on llama-server's port and name the model by an alias (infra D-72, D-73)
+ALIAS_ENGINES = ("strata", "maya")
+
+
 def gpu_out(raw: dict[str, Any]) -> dict[str, Any]:
     return {k: raw.get(k) for k in GPU_KEYS}
 
@@ -215,16 +219,20 @@ def _preset(listing: dict[str, Any] | None, name: str | None) -> dict[str, Any] 
 
 def loaded_label(props: Props | None, listing: dict[str, Any] | None) -> tuple[str, str | None]:
     """(name, quant) of the loaded model: the active preset's label when the loaded file is
-    that preset's file, otherwise what the file name says. Strata names its model by an
-    alias of its own, never the file: for an active Strata preset its label stands."""
+    that preset's file, otherwise what the file name says. Strata and Maya name their
+    model by an alias of their own, never the file: for an active preset of theirs its label
+    stands, and where the alias names no quantization (Maya's) the preset's file does."""
     assert props is not None  # noqa: S101
     row = _preset(listing, listing.get("active") if listing else None)
-    if (
-        row
-        and row.get("label")
-        and (row.get("engine") == "strata" or (row.get("file") and row["file"] == props.file))
-    ):
-        return str(row["label"]), props.quant
+    if row and row.get("label"):
+        file = row.get("file")
+        if row.get("engine") in ALIAS_ENGINES:
+            quant = props.quant
+            if quant is None and isinstance(file, str) and file:
+                quant = model_label(file, None)[1]
+            return str(row["label"]), quant
+        if file and file == props.file:
+            return str(row["label"]), props.quant
     return props.model, props.quant
 
 

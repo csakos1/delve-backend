@@ -69,6 +69,8 @@ class FakeLlama:
         async def health() -> Response:
             if fake.health == "unloaded":  # 200, but the body says the model is not in yet
                 return JSONResponse({"status": "ok", "loaded": False, "service": "strata"})
+            if fake.health == "maya-unloaded":  # Maya's way of saying the same (D-73)
+                return JSONResponse({"status": "ok", "unloaded": True})
             code = {"ok": 200, "loading": 503}.get(fake.health, 500)
             return JSONResponse({"status": fake.health}, status_code=code)
 

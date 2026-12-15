@@ -9,7 +9,10 @@ A Strata preset (delve-infra D-72) is served on the same port by Strata, which a
 these endpoints in its own shape: `/slots` has no task id and counts the prompt only, and
 `/metrics` is JSON (the request in flight under `live`, running sums under `totals`). The
 slot and the counters are then made from that JSON, so the meter and the throughput see
-what llama-server would have said.
+what llama-server would have said. Project Maya (delve-infra D-73) answers the same way
+- its `/slots` has no token count at all, its `/metrics` the same `live`, `totals` and
+`requests` - and is read by the same code; its `/health` says `"unloaded": true` while the
+model is not in memory.
 """
 
 from __future__ import annotations
@@ -247,17 +250,20 @@ class LlamaClient:
         return parse_metrics((await self._get("/metrics")).text)
 
     async def health(self) -> bool:
-        """True once the model is loaded; False while it loads (503, or Strata's
-        `"loaded": false`)."""
+        """True once the model is loaded; False while it loads (503, Strata's
+        `"loaded": false` or Maya's `"unloaded": true`)."""
         try:
             r = await self._http.get("/health")
         except httpx.HTTPError as exc:
             raise LlamaUnavailable(f"/health: {type(exc).__name__}") from exc
         if r.status_code == 200:
-            # Strata names it in its answer (its port opens only after loading, so far)
+            # Strata and Maya name it in the answer (their ports open only after loading,
+            # so far): Strata's `loaded`, Maya's `unloaded`
             with contextlib.suppress(ValueError):
                 body = r.json()
-                if isinstance(body, dict) and body.get("loaded") is False:
+                if isinstance(body, dict) and (
+                    body.get("loaded") is False or body.get("unloaded") is True
+                ):
                     return False
             return True
         if r.status_code == 503:
