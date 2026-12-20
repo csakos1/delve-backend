@@ -24,8 +24,10 @@ conversation_id, kind, text, closes_no?}`. The backend makes each a proposal onc
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
+import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -45,6 +47,7 @@ MEMORY_FILE = "memory.md"
 CHATS_SUBDIR = "chats"
 CHAT_MAX_CHARS = 300_000  # a longer chat keeps its start and its end
 CHAT_HEAD_CHARS = 30_000
+STRAY_AFTER_S = 600.0
 EVENT_VERSION = 1
 EVENT_LINE_MAX = 16 * 1024
 _EVENT_ID = re.compile(r"[0-9a-f]{32}")
@@ -291,11 +294,19 @@ def write_project(directory: Path, rendered: ProjectFiles) -> int:
     return changed
 
 
-def stray_dirs(root: Path, known: set[str]) -> list[Path]:
-    """Project directories of projects that are gone (deleted while the backend was down)."""
-    return [
-        p for p in root.iterdir() if p.is_dir() and _UUID_DIR.match(p.name) and p.name not in known
-    ]
+def stray_dirs(root: Path, known: set[str], *, older_than_s: float = STRAY_AFTER_S) -> list[Path]:
+    """Project directories of projects that are gone (deleted while the backend was down),
+    untouched for `older_than_s`: a project made while the mirror was being written has a
+    fresh directory, and keeps it."""
+    now = time.time()
+    out = []
+    for p in root.iterdir():
+        if not p.is_dir() or not _UUID_DIR.match(p.name) or p.name in known:
+            continue
+        with contextlib.suppress(OSError):
+            if now - p.stat().st_mtime > older_than_s:
+                out.append(p)
+    return out
 
 
 # --- the agent's proposals --------------------------------------------------------------------

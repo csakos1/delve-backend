@@ -5,6 +5,7 @@ the block and sending the update, the agent's proposals, the search and the mirr
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -404,7 +405,11 @@ async def test_the_mirror(
         await s.flush()
         s.add(Message(conversation_id="c_1", role="user", content="szia", created_at=NOW))
         await s.commit()
-    (root / str(uuid.uuid4())).mkdir()  # a project deleted while the backend was down
+    gone = root / str(uuid.uuid4())  # a project deleted while the backend was down
+    gone.mkdir()
+    os.utime(gone, (0, 0))
+    fresh = root / str(uuid.uuid4())  # one made while the mirror is written: stays
+    fresh.mkdir()
     (root / "notes-of-the-user").mkdir()  # not a project's: stays
     assert await svc.mirror() > 0
     index = json.loads((root / "index.json").read_text())
@@ -418,7 +423,7 @@ async def test_the_mirror(
     assert "- #1 A sorrend: A" in memory and "## Proposals waiting for the user" in memory
     assert "szia" in (root / str(pid) / "chats" / "c_1.md").read_text()
     assert sorted(p.name for p in root.iterdir()) == sorted(  # noqa: ASYNC240
-        ["index.json", "notes-of-the-user", str(pid)]
+        ["index.json", "notes-of-the-user", str(pid), fresh.name]
     )
     assert await svc.mirror() == 0  # nothing changed
     async with db() as s:
