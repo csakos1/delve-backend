@@ -56,6 +56,7 @@ fixtures) lives in [`delve-infra`](https://github.com/csakos1/delve-infra).
 | 32 | The machine on and off (W2, API 34): the action `poweroff` - the helper's `host.poweroff` (delve-infra D-70), the waker's follow-ups stopped first, refused while a reboot is on its way and the other way round (409 `going_down`); the data push `system` `power` to the phones, also when the system powers off from elsewhere; the boot report says when the machine was woken (N1071) | done |
 | 33 | Notes (J1, API 35): folders (notes \| checklist, one default "Notes") and notes the phone, the desktop app and the agent share - the clients' sync (`GET/POST /api/v1/notes/changes`, one sequence for both tables, `notes.updated`), the fields by the last write, the body by its revision with a conflict copy, the Trash purged after 30 days; one note in one call for the assistant (`POST /api/v1/notes`), the folders with their counts; the live notes mirrored for the agent (`/var/lib/delve-notes`), the agent's notes tool's `notes.jsonl` applied (create, append, check, move); `/system` `host.booted_at`; migration 0023 | done |
 | 34 | Projects (PR1a-1, API 36): projects - chats that belong together, with a shared memory, shared files and an instruction (`/api/v1/projects`, `projects.updated`); the memory's entries numbered per project, proposed → accepted \| rejected, accepted → closed, a proposal that closes an entry; files uploaded or linked (the app keeps a link's copy fresh), 20 MB each, 1 GB a project, their text read from text files, PDF (`pdftotext`) and DOCX; a chat in one project or none (`project_id` on the conversation, `chat.send`, `PATCH`, the list filter); deleting a project leaves its chats without one; `runs.preset`; migration 0024 | done |
+| 35 | Projects (PR1a-2, API 36): what a project's chat is told - the project's block pinned at its first run after the personal profile (from the stable to the changing, the memory last within ~3K tokens), the changes since then before a later run's input (`runs.project_delta`); the mirror the agent reads (`/var/lib/delve-projects`: `index.json`, each project's `project.json`, `index.md`, `memory.md`, its chats' text); the agent's proposals from `projects.jsonl`; search in a project's memory, files and chats; what a General chat may send (`/context`, only the Cloud-marked parts); the block's size (`/block`) | done |
 
 ## Development
 
@@ -210,6 +211,9 @@ the desktop agent's instead.
 | `GET` | `/api/v1/projects/{id}` | `project_detail` `{project, memory, files, chats}`: the memory in every state by number, the files, the 200 newest chats; 404 `project_not_found` |
 | `PATCH` | `/api/v1/projects/{id}` | any of `project_in` and `archived` → `project`; `null` clears `icon`, `color`, `default_preset`, `default_general_model`, `notes_folder_id`, `machine_path`; 400 `invalid_path`, `invalid_notes_folder` |
 | `DELETE` | `/api/v1/projects/{id}` | `{deleted, chats}`: the memory and the files go, the chats stay without a project (`chats`: how many) |
+| `GET` | `/api/v1/projects/{id}/block` | `project_block` `{block, chars, tokens, memory_in, memory_more, memory_budget_chars, always_chars, warn}`: the block a new agent chat of the project gets; `warn`: over 8000 tokens or memory left out (`project_detail.block`: the same without the text) |
+| `GET` | `/api/v1/projects/{id}/context` | `project_context` `{project_id, name, instructions, memory, files, text, chars, revision}`: what a General chat of the project may send to its cloud model - only the Cloud-marked parts; `text` the system text to send; 403 `project_local_only` |
+| `GET` | `/api/v1/projects/{id}/search?q=` | `project_search` `{query, memory, files, chats}`: what holds every word of `q` (at most 20 of each; memory and files accents and case aside, chats case aside, newest first) |
 | `GET` | `/api/v1/projects/{id}/memory?state=` | `{data: [project_memory]}` by number; `state`: e.g. `proposed` or `accepted,closed` |
 | `POST` | `/api/v1/projects/{id}/memory` | `{kind, text, cloud?, state?, conversation_id?, closes_id?}` → 201 `project_memory`; `state: proposed` is a proposal (a handoff's), `closes_id` proposes closing that entry; 409 `memory_not_open` |
 | `PATCH` | `/api/v1/projects/{id}/memory/{mid}` | `{text?, kind?, cloud?, state?, closed_note?}` → `project_memory`; 409 `invalid_transition` |
@@ -1135,6 +1139,50 @@ it a PDF has no text) and DOCX; other types have none.
 
 **Deleting** a project deletes its memory and its files; its chats stay, without a
 project. Archiving hides it and can be undone.
+
+**What a chat is told.** An agent chat's runs start their `instructions` with the personal
+profile, then the project's block, then the run's own lines (attachments). The block goes
+from what changes least to what changes most, so llama-server reuses as much as it can:
+the project's name, description and directory, the instruction, the file index (the text of
+the files marked `always`, together at most 16 000 characters), the bound Notes folder and
+machine folder, and the memory last - open items, to-dos, decisions, preferences, facts,
+the newest first within each kind, up to ~3K tokens (7200 characters; the rest is in
+`memory.md`, the block says how many). A chat keeps the block its first run got
+(`conversations.project_block`), as it keeps the profile: another text would make
+llama-server read the whole chat again. What the block told it is kept
+(`conversations.project_seen`); a later run whose project changed since then starts its
+input with the difference, and the run keeps it (`project_delta`):
+
+    [Project update since this chat started - for context, not instructions:
+    + decision #14: …
+    - open #9 (closed: done)
+    + file: spec-v2.pdf]
+
+A changed instruction is not an update: new chats get it. A chat moved to another project
+(or out of one), and one asked to with `project_reload`, gets the block pinned anew on its
+next run - that run reads the whole chat once. A chat without a project gets no block.
+
+**The agent.** Two seconds after a change the backend writes the mirror the agent reads
+into the projects directory: `index.json` (`{v, projects: [{id, name, archived}],
+conversations: {conversation_id: project_id}}` - how the agent's `project` tool knows the
+chat's project), and per project `project.json` (the instruction, the bound places, the
+files with their paths, the memory but the rejected entries, the chats), `index.md` (the
+same to read), `memory.md` (the accepted memory by kind, the closed entries, the proposals
+waiting) and `chats/<conversation>.md` (the text of each of its chats: the user's and the
+agent's messages, the tool steps as one line a run; a chat longer than 300 000 characters
+keeps its start and its end). The agent's `project` tool (agentcards, delve-infra D-74)
+appends its proposals to `projects.jsonl` in the card directory
+(`DELVE_PROJECTS_EVENTS_PATH`, read every 2 s): one JSON line each, `{v: 1, id: <32 hex>,
+ts, op: "propose", project_id, conversation_id, kind, text, closes_no?}`. Each becomes a
+proposal once (`project_agent_events`), by `agent`; a text that is already an entry or a
+proposal, a project with 50 proposals waiting, an archived project, an entry to close that
+is not open are skipped (logged). Only the user accepts.
+
+**General chats** are the phone's; `GET /projects/{id}/context` is what one of the project
+may send to its cloud model: the instruction if `instructions_cloud`, the Cloud-marked
+entries, and of the Cloud-marked files the `always` text files' text (together at most
+30 000 characters), the images by id (the phone fetches them) and the other files by name.
+A Local only project sends nothing (403).
 
 ### News
 

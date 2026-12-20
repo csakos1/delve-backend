@@ -217,8 +217,15 @@ def create_app(
             keep_days=settings.notes_keep_days,
         )
         app.state.notes = notes
-        projects = ProjectService(sessionmaker, hub, root=settings.projects_dir)
+        projects = ProjectService(
+            sessionmaker,
+            hub,
+            root=settings.projects_dir,
+            events_path=settings.projects_events_path,
+            poll_s=settings.projects_poll_s,
+        )
         app.state.projects = projects
+        manager.projects = projects
         jobs = JobsService(sessionmaker, hub, push=push.terminal)
         app.state.jobs = jobs
         timeline = TimelineService(
@@ -292,6 +299,7 @@ def create_app(
             await watches.start()
             await news.start()
             await notes.start()
+            await projects.start()
             await jobs.start()
             await machine.start()
             await timeline.start()

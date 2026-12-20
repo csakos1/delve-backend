@@ -68,6 +68,7 @@ from delve.news import topic_out as news_topic_out
 from delve.notes import DEFAULT_FOLDER_ID, folder_out, folder_stat_out, note_out
 from delve.persona import Persona, Section, Topic, persona_out, section_out, topic_out
 from delve.projects import file_out, memory_out, project_out
+from delve.projects.block import general_context
 from delve.schedules import schedule_out, schedule_run_out
 from delve.screen import parse_context
 from delve.serialize import (
@@ -583,7 +584,14 @@ def _projects_shapes() -> dict[str, Any]:
     -> project_file_text (409 no_text unless text_state is ok); PATCH .../files/{id}
     project_file_patch (always: 409 too_large_for_always over 8000 characters, no_text)
     -> project_file; DELETE -> 204. source: upload | link; text_state: none | pending |
-    ok | failed | unsupported (text from text files, PDF, DOCX)."""
+    ok | failed | unsupported (text from text files, PDF, DOCX).
+    PR1a-2: GET .../block -> project_block (the block a new agent chat gets: chars, tokens
+    as chars / 2.4, memory_in / memory_more: entries in it and left to memory.md, warn:
+    over 8000 tokens or memory left out; project_detail.block: the same without the text);
+    GET .../context -> project_context (what a General chat may send: only Cloud-marked
+    parts; text: the system text to send, revision: its hash; files: kind text | image |
+    other, inline: its text is in `text`; 403 project_local_only); GET .../search?q= ->
+    project_search (every word of q; memory and files accents and case aside)."""
     from delve.api.projects import FilePatch, LinkBody, MemoryBody, MemoryPatch, ProjectNew
     from delve.api.projects import ProjectPatch as Patch
 
@@ -603,6 +611,14 @@ def _projects_shapes() -> dict[str, Any]:
         created_by="d", created_at=_T, updated_at=_T,
     )  # fmt: skip
 
+    block = _keys(
+        dict.fromkeys(
+            ("block", "chars", "tokens", "memory_in", "memory_more", "memory_budget_chars",
+             "always_chars", "warn"), 1,
+        )
+    )  # fmt: skip
+    context = _keys(general_context(project, [], [], {}))
+
     def fields(*models: type[Any]) -> dict[str, Any]:
         keys: dict[str, Any] = _keys(dict.fromkeys({k for m in models for k in m.model_fields}, 1))
         return keys
@@ -615,7 +631,31 @@ def _projects_shapes() -> dict[str, Any]:
             "memory": "project_memory[]",
             "files": "project_file[]",
             "chats": "conversation[]",
+            "block": "project_block_size",
         },
+        "project_block": block,
+        "project_block_size": {k: v for k, v in block.items() if k != "block"},
+        "project_context": {
+            **_keys(context),
+            "memory": "project_context_memory[]",
+            "files": "project_context_file[]",
+        },
+        "project_context_memory": _keys({"no": 1, "kind": 1, "text": 1}),
+        "project_context_file": _keys(
+            dict.fromkeys(("id", "name", "mime", "kind", "available", "summary", "inline"), 1)
+        ),
+        "project_search": {
+            "query": True,
+            "memory": "project_memory[]",
+            "files": "project_search_file[]",
+            "chats": "project_search_chat[]",
+        },
+        "project_search_file": _keys({"file_id": 1, "name": 1, "line": 1}),
+        "project_search_chat": _keys(
+            dict.fromkeys(
+                ("conversation_id", "title", "message_id", "role", "created_at", "line"), 1
+            )
+        ),
         "project_deleted": {"deleted": True, "chats": True},
         "project_memory": _keys(memory_out(entry)),
         "project_file": _keys(file_out(file)),

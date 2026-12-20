@@ -21,7 +21,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Protocol
 
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -52,6 +52,7 @@ from delve.hermes.client import (
 from delve.hermes.models import RunStatus, SessionMessage
 from delve.hermes.sse import HermesEvent, HermesProtocolError
 from delve.llama import LlamaClient
+from delve.projects.block import with_delta
 from delve.projects.service import usable_project
 from delve.runs import late, steps
 from delve.runs.context import ContextMeter, Measurement
@@ -88,6 +89,16 @@ MESSAGE_STATUS_FOR = {"completed": "final", "cancelled": "cancelled", "failed": 
 
 class NotFound(LookupError):
     pass
+
+
+class ProjectContext(Protocol):
+    """What a chat is told about its project (PR1, `delve.projects.ProjectService`)."""
+
+    async def pin(self, project_id: uuid.UUID) -> tuple[str, dict[str, Any]]: ...
+
+    async def delta_for(
+        self, project_id: uuid.UUID, seen: dict[str, Any]
+    ) -> tuple[str | None, dict[str, Any]]: ...
 
 
 class Keep:
@@ -222,6 +233,8 @@ class RunManager:
         self.side_work: Callable[[], Awaitable[bool]] | None = None
         # M: which model is loaded (set by the SystemService); None: nobody knows
         self.active_model: Callable[[], Awaitable[ActiveModel]] | None = None
+        # PR1: the projects' blocks and updates (set by the app); None: chats get none
+        self.projects: ProjectContext | None = None
 
     async def _model_now(self) -> ActiveModel:
         if self.active_model is None:
@@ -723,16 +736,20 @@ class RunManager:
             run.preset = model.preset or run.preset
             run.status, run.started_at = "starting", run.started_at or now()
             persona = await self._persona_of(conv)
+            block, update_text, new_seen = await self._project_of(conv, run, resume=resume)
             await s.commit()
             conv_id, thinking, key = conv.id, run.thinking, run.idempotency_key
             origin = run.origin
             prepared = RunInput(run.input, run.instructions)
             if self._attachments is not None:  # images and file paths of the message (B6)
                 prepared = await self._attachments.run_input(s, run)
-            if persona:  # first: the same text in every run of the chat stays cached
+            if persona or block:  # first: the same text in every run of the chat stays cached
                 prepared = RunInput(
-                    prepared.input, "\n\n".join(filter(None, [persona, prepared.instructions]))
+                    prepared.input,
+                    "\n\n".join(filter(None, [persona, block, prepared.instructions])),
                 )
+            if update_text:  # the project's changes since the block: before the input
+                prepared = RunInput(with_delta(update_text, prepared.input), prepared.instructions)
         self.active_run_id = qid
         meter = self._new_meter()
         if meter is not None:
@@ -755,11 +772,10 @@ class RunManager:
                 update(Run).where(Run.run_id == qid).values(run_id=run_id, status="running")
             )
             await s.execute(update(Message).where(Message.run_id == qid).values(run_id=run_id))
-            await s.execute(
-                update(Conversation)
-                .where(Conversation.id == conv_id)
-                .values(last_run_id=run_id, updated_at=now())
-            )
+            values: dict[str, Any] = {"last_run_id": run_id, "updated_at": now()}
+            if new_seen is not None:  # the update reached Hermes: the chat knows it now
+                values["project_seen"] = new_seen
+            await s.execute(update(Conversation).where(Conversation.id == conv_id).values(**values))
             msg = Message(
                 conversation_id=conv_id, run_id=run_id, role="assistant", status="streaming"
             )
@@ -806,6 +822,39 @@ class RunManager:
             log.exception("personal profile not readable")
             return ""
         return conv.persona
+
+    async def _project_of(
+        self, conv: Conversation, run: Run, *, resume: bool
+    ) -> tuple[str, str | None, dict[str, Any] | None]:
+        """(the project block of the chat's runs, the update for this run, what the chat
+        knows after it). The block is pinned at the chat's first run (decision 2744, as
+        the profile); a chat without a project pins none. A block or an update that cannot
+        be read now is left out - the next run asks again."""
+        if self.projects is None:
+            return conv.project_block or "", None, None
+        if conv.project_id is None:
+            if conv.project_block is None:
+                conv.project_block = ""
+            return conv.project_block, None, None
+        if conv.project_block is None:
+            try:
+                text, seen = await self.projects.pin(conv.project_id)
+            except Exception:
+                log.exception("project block not readable")
+                return "", None, None
+            conv.project_block, conv.project_seen = text, seen
+            return text, None, None
+        if resume and run.project_delta is not None:
+            return conv.project_block, run.project_delta, None
+        try:
+            update_text, seen = await self.projects.delta_for(
+                conv.project_id, conv.project_seen or {}
+            )
+        except Exception:
+            log.exception("project update not readable")
+            return conv.project_block, None, None
+        run.project_delta = update_text
+        return conv.project_block, update_text, seen if update_text else None
 
     async def _create_with_retry(
         self,

@@ -202,6 +202,40 @@ async def delete_project(request: Request, device: Device, project_id: uuid.UUID
     return {"deleted": True, "chats": chats}
 
 
+@router.get("/projects/{project_id}/block")
+async def get_block(request: Request, _device: Device, project_id: uuid.UUID) -> Any:
+    """`project_block`: the block a new agent chat of the project gets, and its size (PX15)."""
+    try:
+        return await _service(request).block_info(project_id)
+    except ProjectError as exc:
+        raise _refused(exc) from exc
+
+
+@router.get("/projects/{project_id}/context")
+async def get_context(request: Request, _device: Device, project_id: uuid.UUID) -> Any:
+    """`project_context`: what a General chat of the project may send to its cloud model -
+    only what is marked Cloud; 403 `project_local_only`."""
+    try:
+        return await _service(request).context(project_id)
+    except ProjectError as exc:
+        raise _refused(exc) from exc
+
+
+@router.get("/projects/{project_id}/search")
+async def search(
+    request: Request,
+    _device: Device,
+    project_id: uuid.UUID,
+    q: Annotated[str, Query(min_length=1, max_length=200)],
+) -> Any:
+    """`project_search`: the memory entries, file texts and chat messages of the project
+    that hold every word of `q` (at most 20 of each, chats newest first)."""
+    try:
+        return await _service(request).search(project_id, q)
+    except ProjectError as exc:
+        raise _refused(exc) from exc
+
+
 # --- memory -----------------------------------------------------------------------------------
 
 

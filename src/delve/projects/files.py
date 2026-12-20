@@ -223,6 +223,17 @@ class FileStore:
         shutil.rmtree(self.project_dir(project_id), ignore_errors=True)
 
 
+def write_if_changed(path: Path, text: str) -> bool:
+    """Writes `text` unless the file already holds it; True when it wrote."""
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return False
+    except OSError:
+        pass
+    _atomic(path, text.encode("utf-8"))
+    return True
+
+
 def _atomic(path: Path, data: bytes) -> None:
     tmp = path.with_name(f".{path.name}.part")
     try:

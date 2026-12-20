@@ -10,6 +10,8 @@ import contextlib
 import hashlib
 import logging
 import mimetypes
+import os
+import shutil
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -17,12 +19,34 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from delve.attachments import disk_name, display_name, normalize_mime
-from delve.db.models import Conversation, NoteFolder, Project, ProjectFile, ProjectMemory
-from delve.events import EventHub
+from delve.db.models import (
+    CardIngestOffset,
+    Conversation,
+    Message,
+    NoteFolder,
+    Project,
+    ProjectAgentEvent,
+    ProjectFile,
+    ProjectMemory,
+    Run,
+    ToolStep,
+)
+from delve.events import Envelope, EventHub
+from delve.notes import fold
+from delve.projects import mirror as mirror_mod
+from delve.projects.block import (
+    BLOCK_WARN_TOKENS,
+    MEMORY_BUDGET_CHARS,
+    build_block,
+    delta,
+    general_context,
+    tokens,
+)
 from delve.projects.core import (
     ALWAYS_MAX_CHARS,
     CHATS_IN_DETAIL,
@@ -49,10 +73,18 @@ from delve.projects.core import (
     memory_out,
     project_out,
 )
-from delve.projects.files import FileStore, extract_text, kind_of
+from delve.projects.files import FileStore, extract_text, kind_of, write_if_changed
 from delve.serialize import conversation_out
 
 log = logging.getLogger("delve.projects")
+
+AGENT = "agent"
+PROPOSALS_MAX = 50  # an agent's proposals waiting in one project; more are skipped
+MIRROR_DELAY_S = 2.0
+MAX_READ = 1024 * 1024
+SEARCH_MAX = 20
+# hub events after which the mirror's chats may have changed
+_MIRROR_EVENTS = {"run.finished", "conversation.created", "conversation.updated"}
 
 # memory states a user may move an entry between (proposed -> rejected -> accepted: a
 # change of mind; closed -> accepted: reopened)
@@ -127,20 +159,74 @@ class ProjectService:
         hub: EventHub,
         *,
         root: Path,
+        events_path: Path | None = None,
+        poll_s: float = 0.0,
+        mirror_delay_s: float = MIRROR_DELAY_S,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._sm = sessionmaker
         self._hub = hub
         self.store = FileStore(root)
+        self.events_path = events_path
+        self._poll_s = poll_s
+        self._mirror_delay_s = mirror_delay_s
         self._clock = clock or (lambda: datetime.now(UTC))
         self._lock = asyncio.Lock()
         self._bg: set[asyncio.Task[None]] = set()
-        # PR1a-2: the mirror wants to know (a project's id, or None: every project)
+        self._tasks: list[asyncio.Task[None]] = []
+        self._mirror_wanted = asyncio.Event()
+        self._chat_marks: dict[str, tuple[int, int, int]] = {}
+        self._missing_logged = False
+        self._mirror_missing_logged = False
+        # called after every change (a project's id, or None)
         self.on_change: Callable[[uuid.UUID | None], None] | None = None
 
     # --- lifecycle and helpers
 
+    async def start(self) -> None:
+        """The agent's proposals and the mirror (poll_s 0: neither - the tests drive them)."""
+        if self._poll_s <= 0 or self._tasks:
+            return
+        self._hub.add_listener(self._listen)
+        self._mirror_wanted.set()  # the mirror is written once at the start
+        self._tasks = [
+            asyncio.create_task(self._poll_loop(), name="projects-events"),
+            asyncio.create_task(self._mirror_loop(), name="projects-mirror"),
+        ]
+
+    def _listen(self, env: Envelope) -> None:
+        if env.type in _MIRROR_EVENTS:
+            self._mirror_wanted.set()
+
+    async def _poll_loop(self) -> None:
+        while True:
+            try:
+                await self.poll()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("project events failed")
+            await asyncio.sleep(self._poll_s)
+
+    async def _mirror_loop(self) -> None:
+        while True:
+            await self._mirror_wanted.wait()
+            await asyncio.sleep(self._mirror_delay_s)  # a burst of changes: one write
+            self._mirror_wanted.clear()
+            try:
+                await self.mirror()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("projects mirror failed")
+
     async def close(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        for task in self._tasks:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        self._tasks = []
         tasks = list(self._bg)
         for task in tasks:
             task.cancel()
@@ -172,6 +258,7 @@ class ProjectService:
                 "updated_at": self._now().isoformat(),
             },
         )
+        self._mirror_wanted.set()
         if self.on_change is not None:
             self.on_change(project_id)
 
@@ -266,11 +353,14 @@ class ProjectService:
                     )
                 ).scalars()
             )
+        info = await self.block_info(project_id)
+        info.pop("block")
         return {
             "project": out,
             "memory": _memory_list(memory),
             "files": [file_out(f) for f in files],
             "chats": [conversation_out(c) for c in chats],
+            "block": info,
         }
 
     async def create(
@@ -778,6 +868,495 @@ class ProjectService:
         if row.text_state != "ok" or text is None:
             raise ProjectError("no_text", f"no text ({row.text_state})", 409)
         return row, text
+
+    # --- what a chat is told (the run manager)
+
+    async def _parts(
+        self, project_id: uuid.UUID
+    ) -> tuple[Project, list[ProjectMemory], list[ProjectFile], str | None] | None:
+        async with self._sm() as s:
+            project = await s.get(Project, project_id)
+            if project is None:
+                return None
+            rows = await self._memory_rows(s, project_id, None)
+            files = list(
+                (
+                    await s.execute(
+                        select(ProjectFile)
+                        .where(ProjectFile.project_id == project_id)
+                        .order_by(ProjectFile.created_at, ProjectFile.id)
+                    )
+                ).scalars()
+            )
+            folder = None
+            if project.notes_folder_id is not None:
+                row = await s.get(NoteFolder, project.notes_folder_id)
+                folder = row.name if row is not None and row.deleted_at is None else None
+        return project, rows, files, folder
+
+    async def _texts(self, project_id: uuid.UUID, files: Sequence[ProjectFile]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for f in files:
+            if f.always and f.text_state == "ok":
+                text = await asyncio.to_thread(self.store.read_text, project_id, f.id)
+                if text is not None:
+                    out[str(f.id)] = text
+        return out
+
+    async def _block(self, project_id: uuid.UUID) -> Any:
+        parts = await self._parts(project_id)
+        if parts is None:
+            return None
+        project, rows, files, folder = parts
+        return build_block(
+            project, rows, files,
+            directory=str(self.store.project_dir(project_id)),
+            always_texts=await self._texts(project_id, files), notes_folder=folder,
+            now=self._now(),
+        )  # fmt: skip
+
+    async def pin(self, project_id: uuid.UUID) -> tuple[str, dict[str, Any]]:
+        """The block a chat of the project starts with, and what it tells (its `seen`);
+        ("", {}) for a project that is gone."""
+        block = await self._block(project_id)
+        if block is None:
+            return "", {}
+        return str(block.text), dict(block.seen)
+
+    async def delta_for(
+        self, project_id: uuid.UUID, seen: dict[str, Any]
+    ) -> tuple[str | None, dict[str, Any]]:
+        """The update for a chat that knows `seen` (None: nothing changed), and what it
+        knows after it."""
+        parts = await self._parts(project_id)
+        if parts is None:
+            return None, seen
+        _project, rows, files, _folder = parts
+        return delta(seen, rows, files)
+
+    async def block_info(self, project_id: uuid.UUID) -> dict[str, Any]:
+        """PX15: the block a new agent chat would get, and its size."""
+        block = await self._block(project_id)
+        if block is None:
+            raise ProjectError("project_not_found", "no such project", 404)
+        text = str(block.text)
+        n = tokens(text)
+        return {
+            "block": text,
+            "chars": len(text),
+            "tokens": n,
+            "memory_in": block.memory_in,
+            "memory_more": block.memory_more,
+            "memory_budget_chars": MEMORY_BUDGET_CHARS,
+            "always_chars": block.always_chars,
+            "warn": n > BLOCK_WARN_TOKENS or block.memory_more > 0,
+        }
+
+    async def context(self, project_id: uuid.UUID) -> dict[str, Any]:
+        """What a General chat of the project may send to its cloud model (decision 2764);
+        403 for a Local only project."""
+        parts = await self._parts(project_id)
+        if parts is None:
+            raise ProjectError("project_not_found", "no such project", 404)
+        project, rows, files, _folder = parts
+        if project.local_only:
+            raise ProjectError("project_local_only", "nothing of this project leaves", 403)
+        shared = [f for f in files if f.cloud]
+        return general_context(project, rows, files, await self._texts(project_id, shared))
+
+    # --- search (PX2)
+
+    async def search(self, project_id: uuid.UUID, query: str) -> dict[str, Any]:
+        """The project's memory, file texts and chats that hold every word of `query` -
+        memory and files accents and case aside, chats case aside."""
+        words = query.split()
+        folded = fold(query).split()
+        if not folded:
+            raise ProjectError("query_required", "search needs words")
+        async with self._sm() as s:
+            await self._project(s, project_id)
+            rows = await self._memory_rows(s, project_id, None)
+            files = list(
+                (
+                    await s.execute(
+                        select(ProjectFile).where(
+                            ProjectFile.project_id == project_id, ProjectFile.text_state == "ok"
+                        )
+                    )
+                ).scalars()
+            )
+            q = (
+                select(Message, Conversation.title)
+                .join(Conversation, Conversation.id == Message.conversation_id)
+                .where(
+                    Conversation.project_id == project_id,
+                    Message.role.in_(("user", "assistant")),
+                    *[Message.content.ilike(f"%{_like(w)}%", escape="\\") for w in words],
+                )
+                .order_by(Message.id.desc())
+                .limit(SEARCH_MAX)
+            )
+            hits = (await s.execute(q)).all()
+        memory = [
+            r for r in rows
+            if r.state != "rejected" and all(w in fold(r.text) for w in folded)
+        ][:SEARCH_MAX]  # fmt: skip
+        found_files: list[dict[str, Any]] = []
+        for f in files:
+            text = await asyncio.to_thread(self.store.read_text, project_id, f.id)
+            if text is None:
+                continue
+            hay = fold(text)
+            if all(w in hay for w in folded):
+                found_files.append({"file_id": str(f.id), "name": f.name,
+                                    "line": _line_with(text, folded)})  # fmt: skip
+            if len(found_files) >= SEARCH_MAX:
+                break
+        return {
+            "query": query,
+            "memory": _memory_list(memory, rows),
+            "files": found_files,
+            "chats": [
+                {
+                    "conversation_id": m.conversation_id,
+                    "title": title,
+                    "message_id": m.id,
+                    "role": m.role,
+                    "created_at": m.created_at.isoformat() if m.created_at else None,
+                    "line": _line_with(m.content, folded),
+                }
+                for m, title in hits
+            ],
+        }
+
+    # --- the agent's proposals (projects.jsonl)
+
+    async def poll(self) -> int:
+        """Applies the agent's new proposals; returns how many became one."""
+        if self.events_path is None:
+            return 0
+        try:
+            st = os.stat(self.events_path)
+        except OSError as exc:
+            if not self._missing_logged:
+                log.info(
+                    "project events not readable",
+                    extra={"path": str(self.events_path), "error": type(exc).__name__},
+                )
+                self._missing_logged = True
+            return 0
+        self._missing_logged = False
+        key = str(self.events_path)
+        async with self._sm() as s:
+            row = await s.get(CardIngestOffset, key)
+        offset = row.offset_bytes if row is not None else 0
+        if row is not None and (row.inode != st.st_ino or st.st_size < offset):
+            log.info("project events replaced or truncated: reading from the start")
+            offset = 0
+        if st.st_size == offset:
+            return 0
+        chunk = await asyncio.to_thread(_read, self.events_path, offset, MAX_READ)
+        end = chunk.rfind(b"\n")
+        if end < 0:
+            if len(chunk) < MAX_READ:
+                return 0  # the writer is mid-line
+            end = len(chunk) - 1
+        consumed = chunk[: end + 1]
+        events: list[mirror_mod.Proposal] = []
+        for line in consumed.split(b"\n")[:-1]:
+            if not line.strip():
+                continue
+            try:
+                events.append(mirror_mod.parse_event(line))
+            except mirror_mod.InvalidEvent as exc:
+                log.warning("invalid project event skipped", extra={"error": str(exc)})
+        applied = 0
+        touched: set[uuid.UUID] = set()
+        async with self._lock, self._sm() as s:
+            for ev in events:
+                if await self._apply_event(s, ev):
+                    applied += 1
+                    touched.add(ev.project_id)
+            stmt = insert(CardIngestOffset).values(
+                path=key, inode=st.st_ino, offset_bytes=offset + len(consumed),
+                updated_at=self._now(),
+            )  # fmt: skip
+            await s.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=["path"],
+                    set_={
+                        "inode": stmt.excluded.inode,
+                        "offset_bytes": stmt.excluded.offset_bytes,
+                        "updated_at": stmt.excluded.updated_at,
+                    },
+                )
+            )
+            await s.commit()
+        for pid in touched:
+            self._changed(pid, "memory", AGENT)
+        if events:
+            log.info("project events", extra={"read": len(events), "applied": applied})
+        return applied
+
+    async def apply_events(self, events: Sequence[mirror_mod.Proposal]) -> int:
+        """The agent's proposals as they are (tests; `poll` reads them from the file)."""
+        applied = 0
+        touched: set[uuid.UUID] = set()
+        async with self._lock, self._sm() as s:
+            for ev in events:
+                if await self._apply_event(s, ev):
+                    applied += 1
+                    touched.add(ev.project_id)
+            await s.commit()
+        for pid in touched:
+            self._changed(pid, "memory", AGENT)
+        return applied
+
+    async def _apply_event(self, s: AsyncSession, ev: mirror_mod.Proposal) -> bool:
+        seen = (
+            await s.execute(
+                insert(ProjectAgentEvent)
+                .values(id=ev.id, op="propose", project_id=ev.project_id, result="pending")
+                .on_conflict_do_nothing(index_elements=["id"])
+                .returning(ProjectAgentEvent.id)
+            )
+        ).scalar_one_or_none()
+        if seen is None:
+            return False
+        result = "ok"
+        try:
+            async with s.begin_nested():
+                result = await self._propose(s, ev)
+        except ProjectError as exc:
+            result = exc.code
+        except Exception:
+            log.exception("project event failed")
+            result = "failed"
+        await s.execute(
+            update(ProjectAgentEvent).where(ProjectAgentEvent.id == ev.id).values(result=result)
+        )
+        if result != "ok":
+            log.warning("project event skipped", extra={"reason": result})
+        return result == "ok"
+
+    async def _propose(self, s: AsyncSession, ev: mirror_mod.Proposal) -> str:
+        project = (
+            await s.execute(select(Project).where(Project.id == ev.project_id).with_for_update())
+        ).scalar_one_or_none()
+        if project is None:
+            return "no such project"
+        if project.archived_at is not None:
+            return "archived"
+        text = clean_text(ev.text, MEMORY_TEXT_MAX)
+        if not text:
+            return "empty"
+        waiting = await s.scalar(
+            select(func.count()).where(
+                ProjectMemory.project_id == project.id, ProjectMemory.state == "proposed"
+            )
+        )
+        if (waiting or 0) >= PROPOSALS_MAX:
+            return "too many proposals"
+        same = await s.scalar(
+            select(func.count()).where(
+                ProjectMemory.project_id == project.id,
+                ProjectMemory.state.in_(("proposed", "accepted")),
+                ProjectMemory.text == text,
+            )
+        )
+        if same:
+            return "duplicate"
+        closes: uuid.UUID | None = None
+        if ev.closes_no is not None:
+            target = await s.scalar(
+                select(ProjectMemory).where(
+                    ProjectMemory.project_id == project.id, ProjectMemory.no == ev.closes_no
+                )
+            )
+            if target is None:
+                return "no such entry"
+            if target.state != "accepted" or target.closes_id is not None:
+                return "not open"
+            closes = target.id
+        new = MemoryNew(
+            ev.kind, text, state="proposed", source="agent", conversation_id=ev.conversation_id,
+            closes_id=closes,
+        )  # fmt: skip
+        await self._new_entry(s, project, new, text, AGENT, self._now())
+        return "ok"
+
+    # --- the mirror
+
+    async def mirror(self) -> int:
+        """Writes the mirror for the agent (no directory: nothing); returns how many files
+        it wrote or removed."""
+        root = self.store.root
+        if not root.is_dir():
+            if not self._mirror_missing_logged:
+                log.info("projects directory missing", extra={"path": str(root)})
+                self._mirror_missing_logged = True
+            return 0
+        self._mirror_missing_logged = False
+        async with self._sm() as s:
+            projects = list((await s.execute(select(Project).order_by(Project.position))).scalars())
+            chats = list(
+                (
+                    await s.execute(
+                        select(Conversation)
+                        .where(Conversation.project_id.is_not(None))
+                        .order_by(Conversation.updated_at.desc(), Conversation.id.desc())
+                    )
+                ).scalars()
+            )
+            rows = list(
+                (await s.execute(select(ProjectMemory).order_by(ProjectMemory.no))).scalars()
+            )
+            files = list(
+                (
+                    await s.execute(
+                        select(ProjectFile).order_by(ProjectFile.created_at, ProjectFile.id)
+                    )
+                ).scalars()
+            )
+            folder_ids = {p.notes_folder_id for p in projects if p.notes_folder_id}
+            folders = {
+                f.id: f.name
+                for f in (
+                    await s.execute(select(NoteFolder).where(NoteFolder.id.in_(folder_ids)))
+                ).scalars()
+                if f.deleted_at is None
+            }
+            marks = await self._marks(s, [c.id for c in chats])
+            changed = [c.id for c in chats if marks.get(c.id) != self._chat_marks.get(c.id)]
+            texts = await self._chat_texts(s, changed, {p.id: p.name for p in projects}, chats)
+        by_project: dict[uuid.UUID, dict[str, Any]] = {
+            p.id: {"rows": [], "files": [], "chats": []} for p in projects
+        }
+        for r in rows:
+            by_project[r.project_id]["rows"].append(r)
+        for f in files:
+            by_project[f.project_id]["files"].append(f)
+        for c in chats:
+            if c.project_id in by_project:
+                by_project[c.project_id]["chats"].append(c)
+        rendered: dict[uuid.UUID, mirror_mod.ProjectFiles] = {}
+        for p in projects:
+            part = by_project[p.id]
+            folder = folders.get(p.notes_folder_id) if p.notes_folder_id else None
+            rendered[p.id] = mirror_mod.ProjectFiles(
+                project_json=mirror_mod.render_project(
+                    p, part["rows"], part["files"], part["chats"], notes_folder=folder
+                ),
+                overview=mirror_mod.render_overview(
+                    p, part["rows"], part["files"], part["chats"], notes_folder=folder
+                ),
+                memory=mirror_mod.render_memory(p, part["rows"]),
+                chats={c.id: texts.get(c.id) for c in part["chats"]},
+            )
+        index = mirror_mod.render_index(
+            projects, [(c.id, c.project_id) for c in chats if c.project_id]
+        )
+        count = await asyncio.to_thread(self._write_mirror, root, index, rendered)
+        self._chat_marks = {cid: marks[cid] for cid in marks}
+        if count:
+            log.info("projects mirror written", extra={"files": count, "projects": len(projects)})
+        return count
+
+    @staticmethod
+    def _write_mirror(
+        root: Path, index: str, rendered: dict[uuid.UUID, mirror_mod.ProjectFiles]
+    ) -> int:
+        count = 0
+        for pid, files in rendered.items():
+            count += mirror_mod.write_project(root / str(pid), files)
+        for stray in mirror_mod.stray_dirs(root, {str(pid) for pid in rendered}):
+            shutil.rmtree(stray, ignore_errors=True)
+            count += 1
+        count += int(write_if_changed(root / mirror_mod.INDEX_FILE, index))
+        return count
+
+    @staticmethod
+    async def _marks(s: AsyncSession, ids: Sequence[str]) -> dict[str, tuple[int, int, int]]:
+        """Per chat (message count, newest id, messages still streaming): a chat whose
+        mark did not change keeps its file."""
+        if not ids:
+            return {}
+        q = (
+            select(
+                Message.conversation_id,
+                func.count(),
+                func.max(Message.id),
+                func.sum(case((Message.status == "streaming", 1), else_=0)),
+            )
+            .where(Message.conversation_id.in_(ids))
+            .group_by(Message.conversation_id)
+        )
+        out = {cid: (0, 0, 0) for cid in ids}
+        for cid, n, last, streaming in (await s.execute(q)).all():
+            out[cid] = (int(n), int(last or 0), int(streaming or 0))
+        return out
+
+    @staticmethod
+    async def _chat_texts(
+        s: AsyncSession,
+        ids: Sequence[str],
+        names: dict[uuid.UUID, str],
+        chats: Sequence[Conversation],
+    ) -> dict[str, str]:
+        if not ids:
+            return {}
+        messages = list(
+            (
+                await s.execute(
+                    select(Message).where(Message.conversation_id.in_(ids)).order_by(Message.id)
+                )
+            ).scalars()
+        )
+        run_ids = {m.run_id for m in messages if m.run_id}
+        steps: dict[str, list[str]] = {}
+        models: dict[str, str] = {}
+        if run_ids:
+            for run_id, tool in (
+                await s.execute(
+                    select(ToolStep.run_id, ToolStep.tool)
+                    .where(ToolStep.run_id.in_(run_ids))
+                    .order_by(ToolStep.id)
+                )
+            ).all():
+                steps.setdefault(run_id, []).append(tool)
+            for run_id, model in (
+                await s.execute(select(Run.run_id, Run.model).where(Run.run_id.in_(run_ids)))
+            ).all():
+                if model:
+                    models[run_id] = model
+        by_chat: dict[str, list[Message]] = {}
+        for m in messages:
+            by_chat.setdefault(m.conversation_id, []).append(m)
+        out: dict[str, str] = {}
+        for c in chats:
+            if c.id in ids and c.project_id is not None:
+                out[c.id] = mirror_mod.render_chat(
+                    c, names.get(c.project_id, ""), by_chat.get(c.id, []), steps, models
+                )
+        return out
+
+
+def _like(word: str) -> str:
+    return word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _line_with(text: str, words: Sequence[str]) -> str:
+    """The first line that holds one of the (folded) words, at most 200 characters."""
+    for line in text.split("\n"):
+        if any(w in fold(line) for w in words):
+            return " ".join(line.split())[:200]
+    return " ".join(text.split())[:200]
+
+
+def _read(path: Path, offset: int, limit: int) -> bytes:
+    with open(path, "rb") as f:
+        f.seek(offset)
+        return f.read(limit)
 
 
 def _memory_list(

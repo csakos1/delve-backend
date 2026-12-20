@@ -43,8 +43,11 @@ BASE_ENV = {
     "DELVE_NOTES_DIR": "/nonexistent/delve-notes",
     "DELVE_NOTES_EVENTS_PATH": "/nonexistent/delve-notes.jsonl",
     "DELVE_NOTES_POLL_S": "0",
-    # nor its projects directory (test_projects uses tmp_path)
+    # nor its projects directory or the agent's proposals, no polling (test_projects
+    # drives them)
     "DELVE_PROJECTS_DIR": "/nonexistent/delve-projects",
+    "DELVE_PROJECTS_EVENTS_PATH": "/nonexistent/delve-projects.jsonl",
+    "DELVE_PROJECTS_POLL_S": "0",
     # no cron-list polling of the (missing) helper in the app tests; test_watches drives it
     "DELVE_WATCH_RECONCILE_S": "0",
     # never the machine's real news directories, no polling (test_news drives the service)

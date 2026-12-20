@@ -379,6 +379,16 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/projects/{project_id}/block",
+      "query": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/projects/{project_id}/context",
+      "query": []
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/projects/{project_id}/files",
       "query": []
     },
@@ -445,6 +455,13 @@
       "method": "PATCH",
       "path": "/api/v1/projects/{project_id}/memory/{memory_id}",
       "query": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/projects/{project_id}/search",
+      "query": [
+        "q"
+      ]
     },
     {
       "method": "GET",
@@ -1598,7 +1615,70 @@
       "project": "project",
       "memory": "project_memory[]",
       "files": "project_file[]",
-      "chats": "conversation[]"
+      "chats": "conversation[]",
+      "block": "project_block_size"
+    },
+    "project_block": {
+      "always_chars": true,
+      "block": true,
+      "chars": true,
+      "memory_budget_chars": true,
+      "memory_in": true,
+      "memory_more": true,
+      "tokens": true,
+      "warn": true
+    },
+    "project_block_size": {
+      "always_chars": true,
+      "chars": true,
+      "memory_budget_chars": true,
+      "memory_in": true,
+      "memory_more": true,
+      "tokens": true,
+      "warn": true
+    },
+    "project_context": {
+      "chars": true,
+      "files": "project_context_file[]",
+      "instructions": true,
+      "memory": "project_context_memory[]",
+      "name": true,
+      "project_id": true,
+      "revision": true,
+      "text": true
+    },
+    "project_context_memory": {
+      "kind": true,
+      "no": true,
+      "text": true
+    },
+    "project_context_file": {
+      "available": true,
+      "id": true,
+      "inline": true,
+      "kind": true,
+      "mime": true,
+      "name": true,
+      "summary": true
+    },
+    "project_search": {
+      "query": true,
+      "memory": "project_memory[]",
+      "files": "project_search_file[]",
+      "chats": "project_search_chat[]"
+    },
+    "project_search_file": {
+      "file_id": true,
+      "line": true,
+      "name": true
+    },
+    "project_search_chat": {
+      "conversation_id": true,
+      "created_at": true,
+      "line": true,
+      "message_id": true,
+      "role": true,
+      "title": true
     },
     "project_deleted": {
       "deleted": true,

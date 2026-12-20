@@ -114,11 +114,19 @@ class Settings(BaseSettings):
     notes_keep_days: Annotated[int, Field(ge=1, le=3650)] = Field(
         default=90, validation_alias=_env("DELVE_NOTES_KEEP_DAYS")
     )
-    # PR1: Projects. Each project's files (and their extracted text) live in its directory
-    # under projects_dir, where the agent reads them (2750 delve:agent, delve-infra D-74; no
-    # directory: no files). The mirror and the agent's projects.jsonl come with PR1a-2.
+    # PR1: Projects. Each project's files (and their extracted text) and the mirror the
+    # agent reads live under projects_dir (2750 delve:agent, delve-infra D-74; no directory:
+    # no files, no mirror); the agent's project tool appends its proposals to projects.jsonl
+    # in the card directory's read-only mount. poll_s 0: no polling, no mirror (the tests).
     projects_dir: Path = Field(
         default=Path("/var/lib/delve-projects"), validation_alias=_env("DELVE_PROJECTS_DIR")
+    )
+    projects_events_path: Path = Field(
+        default=Path("/run/delve/cards/projects.jsonl"),
+        validation_alias=_env("DELVE_PROJECTS_EVENTS_PATH"),
+    )
+    projects_poll_s: Annotated[float, Field(ge=0, le=3600)] = Field(
+        default=2.0, validation_alias=_env("DELVE_PROJECTS_POLL_S")
     )
 
     # --- HTTP server ---
