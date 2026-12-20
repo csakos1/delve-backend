@@ -677,8 +677,11 @@ def _handoffs_shapes() -> dict[str, Any]:
     transcript up to the newest message at the request, in parts when it is long (parts:
     how many, null for one), then the handoff, then the machine check (check: count, kinds -
     identifier | foreign_script | english | section_missing | fence_no_bash |
-    start_copies_first); thorough adds one fix round from the findings (fixed: kept,
-    before, after). Done, it is stored: file_id (a file of the chat's project) or note_id
+    start_copies_first, and path_unverified - a path put together from a directory and a
+    name the chat has: a warning, no fix round for it); thorough adds one fix round from
+    the findings (fixed: kept, before, after); redacted: random-looking strings the final
+    pass hid (the transcript is masked before the model reads it).
+    Done, it is stored: file_id (a file of the chat's project) or note_id
     (a note in the Notes folder "Átadók"); decision_from..decision_to and
     open_from..open_to: the numbers it gave in its project (the project's next ones move
     past them). GET /api/v1/handoffs?conversation_id=&project_id=&limit= -> handoffs (the

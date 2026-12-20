@@ -22,7 +22,7 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
-PROMPT_VERSION = "v2"
+PROMPT_VERSION = "v2.1"
 CHARS_PER_TOKEN = 2.4  # no tokenizer here: a careful ratio (Strata has none either)
 MAP_RATIO = 0.55  # of the model's window: above it the chat goes in parts (2746)
 PART_TOKENS = 30_000
@@ -62,20 +62,22 @@ Rules
    ends before it is known, write "(nem ellenőrzött)" or "(ismeretlen)". What the
    conversation does not say but you conclude from it gets "(következtetés)". Never invent
    results, commits, file contents or decisions.
-4. Separate who decided: "döntés (felhasználó)" for what the user chose or confirmed;
-   "javaslat (asszisztens)" for what was only proposed and not confirmed. Silence is not
-   confirmation. When the assistant asked something and the user did not answer, the
-   question is open (section 5). Never attribute the assistant's words, questions or
-   proposals to the user.
+4. Separate who decided: "döntés (felhasználó)" for what the user chose, asked for or
+   confirmed - also when its result still waits for an approval (that state is a separate
+   fact); "javaslat (asszisztens)" for what the assistant only proposed and the user did
+   not confirm. Silence is not confirmation. When the assistant asked something and the
+   user did not answer, the question is open (section 5). Never attribute the assistant's
+   words, questions or proposals to the user.
 5. Latest state wins: when something changed during the conversation, give the final
    state; mention the earlier one only where knowing it prevents a mistake.
 6. Keep negative knowledge: what was tried and did not work, and why; rejected options
    with the reason. This saves the next chat from repeating them.
 7. Dense: no greetings, no narration of how the conversation went, lists over prose, no
-   repetition across sections, nothing the next step does not need. Do not judge or
-   characterize content the user pasted (code, logs, configuration) unless the
-   conversation did.
-8. Never copy secrets (passwords, tokens, keys, codes); write "[titok kihagyva]".
+   repetition across sections, nothing the next step does not need. Never describe or
+   evaluate content the user pasted (code, logs, configuration: its size, quality or
+   purpose) beyond what the conversation said about it.
+8. Never copy secrets (passwords, tokens, keys, codes) - not even old, revoked or
+   invalid ones; write "[titok kihagyva]".
 9. Commands go in ```bash blocks, one command per block, exactly as they were run or
    should be run.
 10. Length: as long as needed to continue without the conversation, no longer
@@ -100,13 +102,15 @@ Numbered; unanswered questions of either side, unconfirmed proposals, risks.
 ## 6. Következő lépések
 In order; the first one can be done right away; who does it, where the user said so.
 ## 7. Hivatkozások
-Files, paths, commands, links, identifiers the next chat needs.
+Every path, file, service, commit hash, version, URL and identifier the conversation used
+that the next chat may need - verbatim.
 ## 8. A felhasználó kérései erre a feladatra
-The user's style, constraints and standing requests.
+Only what the user explicitly asked for or stated about style, constraints and standing
+requests - nothing inferred; "—" if none.
 ## 9. Indító üzenet
-2-5 sentences: the first message of the new chat, continuing from the current state -
-what is done, what comes next, what to ask or do first. Never repeat the conversation's
-first message.
+2-5 sentences the user sends as the first message of the new chat, written in the user's
+voice to the new assistant: where the work stands, what comes next, what to do or ask
+first. Never address the user, never repeat the conversation's first message.
 Write "—" under a section that has nothing. Number the decisions {decisions} and the open
 items {open_items}."""
 
@@ -126,9 +130,12 @@ MAP_PROMPT = """Below is part {i} of {n} of a long conversation. Extract notes f
 facts established, decisions (who decided - the user, or only proposed by the assistant),
 state changes (what was done, with identifiers copied character by character), failed
 attempts and why, questions left unanswered, the user's requests and constraints. Bullet
-points, only in {language}, no narration. A message marked "rész i/n" goes on in the next
-part. If a later part may change something, still note it - the final step keeps the
-latest."""
+points, only in {language}, no narration. Keep every identifier that appears - paths,
+services, commit hashes, versions, ids - character by character, even when it seems
+minor. Never copy secrets (passwords, tokens, keys - not even old or invalid ones); write
+"[titok kihagyva]". A message marked "rész i/n" goes on in the next part; a block marked
+"project update" is what the project told the assistant before that answer. If a later
+part may change something, still note it - the final step keeps the latest."""
 
 FIX_PROMPT = """An automatic check found the problems listed in <problems> in the handoff below.
 Fix exactly these problems and change nothing else:
@@ -165,10 +172,35 @@ def _kv(m: re.Match[str]) -> str:
     return f"{m.group(1)}{m.group(2)}{HIDDEN}"
 
 
+# a random-looking run of letters and digits (16+, at least two upper, two lower and two
+# digits) is taken for a key wherever it stands - a token pasted in prose, an old one the
+# chat calls invalid (AT1-0: the models copied those); hex hashes and uuids are lowercase
+RANDOM_RUN = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z0-9]{16,}(?![A-Za-z0-9_])")
+
+
+def _looks_random(run: str) -> bool:
+    upper = sum(c.isupper() for c in run)
+    lower = sum(c.islower() for c in run)
+    digits = sum(c.isdigit() for c in run)
+    return upper >= 2 and lower >= 2 and digits >= 2
+
+
+def _random(m: re.Match[str]) -> str:
+    return HIDDEN if _looks_random(m.group(0)) else m.group(0)
+
+
 def mask(text: str | None) -> str:
     out = BEARER.sub(f"Bearer {HIDDEN}", text or "")
     out = URL_CRED.sub(rf"\1:{HIDDEN}@", out)
-    return SECRET_KV.sub(_kv, out)
+    out = SECRET_KV.sub(_kv, out)
+    return RANDOM_RUN.sub(_random, out)
+
+
+def redact(text: str) -> tuple[str, int]:
+    """The written handoff once more through the mask (a secret the model rebuilt or a
+    note carried); how many were hidden."""
+    out = mask(text)
+    return out, out.count(HIDDEN) - text.count(HIDDEN)
 
 
 def clip(text: str | None, head: int, tail: int) -> str:
@@ -204,13 +236,20 @@ def attachment_names(m: dict[str, Any]) -> list[str]:
     return [f.get("name") or f.get("filename") or "?" for f in (m.get("attachments") or [])]
 
 
-def build_transcript(msgs: Sequence[dict[str, Any]]) -> list[str]:
-    """One block per message (`messages_with_steps` shapes): no reasoning, steps condensed."""
+def build_transcript(
+    msgs: Sequence[dict[str, Any]], deltas: dict[str, str] | None = None
+) -> list[str]:
+    """One block per message (`messages_with_steps` shapes): no reasoning, steps condensed.
+    `deltas`: run id -> the project's changes sent before that run's input (N1191), as a
+    block before its answer."""
     blocks = []
     for m in msgs:
         role = m.get("role")
         when = _when(m.get("created_at"))
         text = mask(m.get("content"))
+        delta = (deltas or {}).get(m.get("run_id") or "") if role == "assistant" else None
+        if delta:
+            blocks.append(f"### [project update · {when}]\n{mask(delta)}")
         if role == "user":
             block = f"### [user · {when}]\n{text}"
             files = attachment_names(m)
@@ -446,6 +485,10 @@ ENGLISH = re.compile(
     r"their|been|because|however|also|into|than)(?![\w/.-])"
 )
 SPLIT_TOK = re.compile(r"[\s`'\"()<>\[\]{};|]+")
+# a pattern, not an identifier: `smooth_N`, `192.168.1.x`, `<prefix>_<szám>`, `step_###`
+PLACEHOLDER = re.compile(r"[<>*#{}]|_N\b|\.x\b|(?<![A-Za-z0-9_])[NXY](?![A-Za-z0-9_])")
+PATHLIKE = re.compile(r"^(?:~|\.{1,2})?/?[\w.@+-]+(?:/[\w.@+-]+)+/?$")
+UNIT = re.compile(r"\s*(?:°C|°|%|ms|s|KB|MB|GB)$")
 HEADING = re.compile(r"(?m)^#{1,3}\s*1\.")
 
 
@@ -489,13 +532,27 @@ def post_check(text: str, source: str, first_user: str = "") -> dict[str, Any]:
         if v in seen or len(v) < 3 or "titok kihagyva" in v or "…" in v or "..." in v:
             continue
         seen.add(v)
-        if not IDENT_HINT.search(v):
+        if not IDENT_HINT.search(v) or PLACEHOLDER.search(v):
             continue
-        cands = [c for c in {v, v.rstrip("/.,;:"), v.strip("'\"")} if c]
+        cands = [
+            c
+            for c in {v, v.rstrip("/.,;:"), v.strip("'\""), v.replace("==", "-"), UNIT.sub("", v)}
+            if len(c) >= 2
+        ]
         if any(fold(c) in src for c in cands) or any(fold(c).lower() in src_lower for c in cands):
             continue
         if tokens is None:
             tokens = _source_tokens(source)
+        if PATHLIKE.match(v):
+            base = v.rstrip("/").rsplit("/", 1)[-1]
+            if base and base in src:
+                same = [t for t in tokens if t.rstrip("/").endswith("/" + base)]
+                if not same:  # put together from a directory and a name the chat has
+                    issues.append({"kind": "path_unverified", "value": v, "closest": None})
+                    continue
+                near = difflib.get_close_matches(v, same, n=1, cutoff=0.0)
+                issues.append({"kind": "identifier", "value": v, "closest": near[0]})
+                continue
         near = difflib.get_close_matches(v, tokens, n=1, cutoff=0.75)
         issues.append({"kind": "identifier", "value": v, "closest": near[0] if near else None})
     plain = QUOTED.sub(" ", INLINE.sub(" ", prose))
@@ -549,9 +606,13 @@ def problems_text(check: dict[str, Any]) -> str:
     return "\n".join(out)
 
 
+SOFT = ("fence_no_bash", "path_unverified")
+
+
 def fix_wanted(check: dict[str, Any]) -> bool:
-    """Only what a fix round can mend (a bare code fence is not worth a model call)."""
-    return any(it["kind"] != "fence_no_bash" for it in check["issues"])
+    """Only what a fix round can mend: not a bare code fence, nor a path the chat makes up
+    from a directory and a name (it may well be right - a warning in the preview)."""
+    return any(it["kind"] not in SOFT for it in check["issues"])
 
 
 def fix_kept(before: dict[str, Any], after: dict[str, Any], old: str, new: str) -> bool:

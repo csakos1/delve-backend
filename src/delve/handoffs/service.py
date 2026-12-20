@@ -93,6 +93,7 @@ def handoff_out(h: Handoff) -> dict[str, Any]:
         "check": {"count": check.get("count", 0), "kinds": check.get("kinds", {})}
         if h.check is not None else None,
         "fixed": work.get("fixed"),
+        "redacted": work.get("redacted", 0),
         "file_id": str(h.file_id) if h.file_id else None,
         "note_id": str(h.note_id) if h.note_id else None,
         "previous_id": str(h.previous_id) if h.previous_id else None,
@@ -372,7 +373,8 @@ class HandoffService:
             ).scalars()
         ]
         project = await s.get(Project, h.project_id) if h.project_id else None
-        blocks = tx.build_transcript(msgs)
+        deltas = {r["run_id"]: r["project_delta"] for r in runs if r.get("project_delta")}
+        blocks = tx.build_transcript(msgs, deltas)
         facts = tx.build_facts(
             conversation_out(conv), msgs, runs, project.name if project else None
         )
@@ -575,6 +577,7 @@ class HandoffService:
 
     async def _finish(self, h: Handoff, src: _Source, text: str, check: dict[str, Any]) -> None:
         now = self._now()
+        text, hidden = tx.redact(text)  # a secret the model rebuilt (the mask ran before)
         title = src.conv.title or src.conv.id
         presets = sorted({t["preset"] for t in h.times or [] if t.get("preset")})
         meta = (f"{now.astimezone().strftime('%Y-%m-%d %H:%M')} · {', '.join(presets) or '?'} · "
@@ -594,6 +597,8 @@ class HandoffService:
             if row is None or row.status not in OPEN:
                 return
             row.status, row.text, row.check = "done", text, check
+            if hidden:
+                row.work = {**(row.work or {}), "redacted": hidden}
             row.file_id, row.note_id = file_id, note_id
             row.step, row.error = row.steps, error
             row.finished_at = row.updated_at = now

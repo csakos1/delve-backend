@@ -88,9 +88,73 @@ def test_mask_keeps_the_key_and_hides_the_value() -> None:
     assert "Bearer [titok kihagyva]" in out
     assert "jelszó: [titok kihagyva]" in out
     assert "max_tokens=250000" in out and "author: csakos1" in out
-    assert FAKE_PROSE in out  # prose: the model's rule 8, not the mask
-    for secret in (FAKE[:8], "zzzzzzzz", "Kert2026@", "abcdefghijklmnop", "Kert2026x"):
+    assert "a régi tokenje ez volt: [titok kihagyva]" in out  # prose: a random-looking run
+    for secret in (FAKE[:8], FAKE_PROSE, "zzzzzzzz", "Kert2026@", "abcdefghijklmnop",
+                   "Kert2026x"):  # fmt: skip
         assert secret not in out
+
+
+def test_random_runs_go_but_hashes_and_names_stay() -> None:
+    keep = (
+        "a91d3b7c0e5f4a2b9d8e7f6a5b4c3d2e1f0a9b8c 018f0000-0000-7000-8000-00000000e001 "
+        "Utf8StringBuilderImpl ModuleNotFoundError Qwen3.8-27B-Q6_K query_id=4f2a9c1e8b7d "
+        "w1thermsensor-2.3.0 c_d6af655e7b6c4e13bf81cab8724662a5"
+    )
+    assert tx.mask(keep) == keep
+    text = "régi token: " + FAKE_PROSE + ", és " + FAKE
+    out, hidden = tx.redact(text)
+    assert hidden == 2 and FAKE_PROSE not in out and FAKE not in out
+    assert tx.redact("semmi titok")[1] == 0
+
+
+def test_a_project_update_goes_before_its_answer() -> None:
+    msgs = [
+        {"role": "user", "content": "Változott valami?", "created_at": "2026-12-20T21:30"},
+        {"role": "assistant", "content": "Igen: ZÖLDFENYŐ.", "run_id": "run_3",
+         "created_at": "2026-12-20T21:31"},
+    ]  # fmt: skip
+    blocks = tx.build_transcript(msgs, {"run_3": "[Project update since …]\n+ #4 ZÖLDFENYŐ"})
+    assert blocks[1].startswith("### [project update · 2026-12-20 21:31]\n[Project update")
+    assert blocks[2].startswith("### [assistant") and len(blocks) == 3
+    assert len(tx.build_transcript(msgs)) == 2
+
+
+def test_the_check_skips_patterns_and_softens_made_up_paths() -> None:
+    source = (
+        "cd /opt/pi-thermo && sed -i s/x/y/ requirements.txt; `/opt/pi-thermo/config.toml`; "
+        "Successfully installed w1thermsensor-2.3.0; offset_c = -0.8; a .env-ből; "
+        "def smooth_4(cfg): ...; 192.168.1.17"
+    )
+    text = GOOD.replace(
+        "- `28-3c01d607e3aa`",
+        "- `smooth_N`, `192.168.1.x`, `<prefix>_<szám>`, `step_###`, `value * X / 100`\n"
+        "- `w1thermsensor==2.3.0`, `-0.8 °C`\n"
+        "- `/opt/pi-thermo/requirements.txt`, `~/src/pi-thermo/.env`\n"
+        "- `~/src/pi-thermo/config.toml`",
+    )
+    check = tx.post_check(text, source + " a91d3b7 thermo-logger.service interval_s = 30 "
+                          "offset_c = -0.8 cd ~/src/pi-thermo && git push", "")  # fmt: skip
+    found = {i["value"]: (i["kind"], i["closest"]) for i in check["issues"]}
+    assert found == {
+        "/opt/pi-thermo/requirements.txt": ("path_unverified", None),
+        "~/src/pi-thermo/.env": ("path_unverified", None),
+        "~/src/pi-thermo/config.toml": ("identifier", "/opt/pi-thermo/config.toml"),
+    }, found
+    assert tx.fix_wanted(check)
+    soft = {"issues": [i for i in check["issues"] if i["kind"] == "path_unverified"]}
+    assert not tx.fix_wanted(soft)
+    assert "requirements.txt" not in tx.problems_text(check)
+
+
+def test_prompt_v2_1() -> None:
+    sp = tx.fold(tx.system_prompt("detailed", "Hungarian"))
+    assert tx.PROMPT_VERSION == "v2.1"
+    assert "in the user's voice to the new assistant" in sp and "Never address the user" in sp
+    assert "also when its result still waits for an approval" in sp
+    assert "nothing inferred" in sp and "not even old, revoked or invalid ones" in sp
+    assert "Every path, file, service, commit hash" in sp
+    mp = tx.fold(tx.map_prompt(1, 3, "Hungarian"))
+    assert "Never copy secrets" in mp and "project update" in mp
 
 
 def _chat(n_short: int, paste: int) -> list[str]:

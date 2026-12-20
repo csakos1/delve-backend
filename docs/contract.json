@@ -1834,6 +1834,7 @@
       "presets": true,
       "previous_id": true,
       "project_id": true,
+      "redacted": true,
       "started_at": true,
       "status": true,
       "step": true,

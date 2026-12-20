@@ -1206,10 +1206,13 @@ somebody else is on llama (`/slots` busy). The steps (`handoffs.updated`: `step`
 
 1. the transcript from the database - the user's text and its attachments' names, each
    tool step in a line (the tool, the command or path, the start and end of its result,
-   its approval) and the answer; no reasoning; secrets masked (a key named like a token,
-   key, secret or password keeps its name, its value goes: `INFLUX_TOKEN_ADMIN=[titok
-   kihagyva]`; `Bearer`; a password in a URL) - and the machine facts (the chat, its
-   messages and runs, the presets, tool steps, files written, commands, approvals);
+   its approval), the project's changes sent before a run (`[project update]`) and the
+   answer; no reasoning; secrets masked (a key named like a token, key, secret or password
+   keeps its name, its value goes: `INFLUX_TOKEN_ADMIN=[titok kihagyva]`; `Bearer`; a
+   password in a URL; any random-looking run of 16+ letters and digits with at least two
+   capitals, two small letters and two digits - hashes and uuids are lowercase) - and the
+   machine facts (the chat, its messages and runs, the presets, tool steps, files written,
+   commands, approvals);
 2. a chat longer than 0.55 of the model's window (tokens counted as characters / 2.4) goes
    in parts of at most 30 000 tokens (0.4 of the window when that is less), filled from the
    end so the last one holds the newest messages; a message longer than a part goes on in
@@ -1218,12 +1221,15 @@ somebody else is on llama (`/slots` busy). The steps (`handoffs.updated`: `step`
 3. the handoff, from the transcript, or from the notes and the last part verbatim; a
    project chat's prompt also has the project's accepted memory (to refer to by number);
    then the machine check: identifiers in backticks the chat does not have (with the
-   closest one it has), words in another script or English, a missing section, a code
-   block without `bash`, a starting message that copies the chat's first one (`check`,
-   `issues`);
+   closest one it has; patterns like `smooth_N` or `192.168.1.x` aside, `name==1.2` is
+   `name-1.2`, a unit may follow a number; a path put together from a directory and a name
+   the chat has is only a warning, `path_unverified`), words in another script or English,
+   a missing section, a code block without `bash`, a starting message that copies the
+   chat's first one (`check`, `issues`);
 4. `thorough`: one fix round from those findings - kept only if it has fewer, every
    section and most of the text (`fixed`);
-5. stored as a file of the chat's project (`file_id`, "Átadó – <chat> – <date>.md"), or
+5. the text once more through the mask (`redacted`: what it hid), then stored as a file
+   of the chat's project (`file_id`, "Átadó – <chat> – <date>.md"), or
    without a project as a note in the Notes folder "Átadók" (`note_id`; the folder is made
    when missing, another one if the user deleted it). In a project the decisions are
    numbered from the project's `next_decision_no` and the open items from `N` +
