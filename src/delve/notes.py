@@ -892,6 +892,27 @@ class NotesService:
         await s.flush()
         return ([row, copy] if copy is not None else [row]), last
 
+    async def ensure_folder(self, folder_id: uuid.UUID, name: str, *, by: str) -> bool:
+        """A folder the backend keeps (the handoffs', AT1), made at the end of the list when
+        it is missing. False: the user deleted it - it stays deleted, the caller makes
+        another."""
+        async with self._lock, self._sm() as s:
+            row = await s.get(NoteFolder, folder_id)
+            if row is not None:
+                return row.deleted_at is None
+            last = await s.scalar(select(func.max(NoteFolder.position)))
+            row = NoteFolder(
+                id=folder_id, name=_clean_line(name, NAME_MAX), kind="notes",
+                position=(last or 0) + 1, is_default=False, rev=1, seq=await self._next_seq(s),
+                updated_at=self._now(), updated_by=by,
+            )  # fmt: skip
+            s.add(row)
+            await s.commit()
+            seq = row.seq
+        self._changed(by, seq)
+        log.info("notes folder made", extra={"by": by})
+        return True
+
     async def create(self, new: NoteNew, *, by: str) -> tuple[dict[str, Any], bool]:
         """One note at once (the assistant, a quick add); the same id again returns the
         note as it is (`False`: nothing was made)."""

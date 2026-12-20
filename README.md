@@ -57,6 +57,7 @@ fixtures) lives in [`delve-infra`](https://github.com/csakos1/delve-infra).
 | 33 | Notes (J1, API 35): folders (notes \| checklist, one default "Notes") and notes the phone, the desktop app and the agent share - the clients' sync (`GET/POST /api/v1/notes/changes`, one sequence for both tables, `notes.updated`), the fields by the last write, the body by its revision with a conflict copy, the Trash purged after 30 days; one note in one call for the assistant (`POST /api/v1/notes`), the folders with their counts; the live notes mirrored for the agent (`/var/lib/delve-notes`), the agent's notes tool's `notes.jsonl` applied (create, append, check, move); `/system` `host.booted_at`; migration 0023 | done |
 | 34 | Projects (PR1a-1, API 36): projects - chats that belong together, with a shared memory, shared files and an instruction (`/api/v1/projects`, `projects.updated`); the memory's entries numbered per project, proposed → accepted \| rejected, accepted → closed, a proposal that closes an entry; files uploaded or linked (the app keeps a link's copy fresh), 20 MB each, 1 GB a project, their text read from text files, PDF (`pdftotext`) and DOCX; a chat in one project or none (`project_id` on the conversation, `chat.send`, `PATCH`, the list filter); deleting a project leaves its chats without one; `runs.preset`; migration 0024 | done |
 | 35 | Projects (PR1a-2, API 36): what a project's chat is told - the project's block pinned at its first run after the personal profile (from the stable to the changing, the memory last within ~3K tokens), the changes since then before a later run's input (`runs.project_delta`); the mirror the agent reads (`/var/lib/delve-projects`: `index.json`, each project's `project.json`, `index.md`, `memory.md`, its chats' text); the agent's proposals from `projects.jsonl`; search in a project's memory, files and chats; what a General chat may send (`/context`, only the Cloud-marked parts); the block's size (`/block`) | done |
+| 36 | Handoffs (AT1a, API 37): a document a new chat can go on from, written from a chat's whole transcript by the loaded model between runs, a model call a step (`side_work`, before the watchers and News); a long chat in parts (notes, then the last part verbatim), the machine check after writing and, `thorough`, one fix round; stored as a project file or a note in the Notes folder "Átadók"; the project's decision and open-item numbers (`/api/v1/handoffs`, `handoffs.updated`); migration 0025 | done |
 
 ## Development
 
@@ -226,6 +227,10 @@ the desktop agent's instead.
 | `GET` | `/api/v1/projects/{id}/files/{fid}/text?offset=&limit=` | `{text, offset, chars, more}`: the extracted text; 409 `no_text` unless `text_state` is `ok` |
 | `PATCH` | `/api/v1/projects/{id}/files/{fid}` | `{name?, cloud?, always?, summary?, link_path?}` → `project_file`; 409 `too_large_for_always` (over 8000 characters), `no_text` |
 | `DELETE` | `/api/v1/projects/{id}/files/{fid}` | 204 |
+| `POST` | `/api/v1/conversations/{id}/handoff` | API 37: `handoff_in` `{depth?, mode?, language?}` (all optional: `depth` `brief` \| `detailed` \| `thorough`, default `detailed`; `mode` `new`; `language` default `Hungarian`) → 202 `handoff` (`queued`); 404 `not_found`, 409 `handoff_running` (one of the chat is being written), `empty_chat`; see "Handoffs" |
+| `GET` | `/api/v1/handoffs?conversation_id=&project_id=&limit=` | `handoffs` `{data: [handoff], updated_at}`, the newest first |
+| `GET` | `/api/v1/handoffs/{id}` | `handoff_detail` `{handoff, text, facts, issues, times}`: `text` the model's Markdown (`null` until done), `facts` the machine facts, `issues` what the check found, `times` one per model call; 404 `not_found` |
+| `POST` | `/api/v1/handoffs/{id}/cancel` | → `handoff` (`cancelled`, after the model call in flight); 409 `not_open` |
 | `GET` | `/api/v1/news` | `news_digest`: the Dashboard's News block; see "News" |
 | `GET` | `/api/v1/news/items?topic=&saved=&weekly=&min_score=&before=&limit=` | `{data: [news_item], next_before}`: the lead stories, newest first; `saved=true`: the saved ones; `weekly=true`: the best unopened ones of the last 7 days (one page, best first); `min_score` (0-9): only the stories scored that much (unscored ones are left out; the app asks for 5) |
 | `GET` | `/api/v1/news/sections` | `{data: [news_section]}` (API 17): the News page's All view - each enabled topic in its order (`topic`, `name`), of its stories scored 5 or more `count` (last 24 hours), `week` (last 7 days), `new` (unread, last 24 hours; API 18), `must` (scored 9, last 24 hours; API 32) and `top` (the best 3 of the last 24 hours, read ones too) |
@@ -275,6 +280,7 @@ Server events: `conversation.created`, `conversation.updated`, `message.created`
 `machine.updated` (`{state, updated_at}`, API 26),
 `timeline.updated` (`{latest_id, updated_at}`, API 27),
 `notes.updated` (`{seq, by, updated_at}`, API 35), `projects.updated` (`{project_id, what, by, updated_at}`, API 36),
+`handoffs.updated` (`{id, conversation_id, project_id, status, step, steps, updated_at}`, API 37),
 `error`, plus `keepalive` every 20 s, and
 `push` (API 21, see "Push notifications") on the socket of a device without an FCM token. Close codes: 4400 protocol error, 4401 unauthorized,
 4408 hello timeout or slow consumer.
@@ -1183,6 +1189,51 @@ may send to its cloud model: the instruction if `instructions_cloud`, the Cloud-
 entries, and of the Cloud-marked files the `always` text files' text (together at most
 30 000 characters), the images by id (the phone fetches them) and the other files by name.
 A Local only project sends nothing (403).
+
+### Handoffs
+
+A document a new chat - or the user, weeks later - can go on from without the chat (AT1,
+API 37): goal, state, decisions (who decided), what did not work, open items, next steps,
+references, the user's requests for the task, and a starting message for the new chat, in
+fixed Hungarian headings, then the machine facts (`delve.handoffs`).
+
+`POST /conversations/{id}/handoff` records where the chat ends now (its newest message)
+and queues the handoff (202). It is written between runs, a model call a step, in
+`RunManager.side_work` before the watchers and News: a chat message never waits for more
+than the call in flight, and a handoff waits while its own chat has an open run or while
+somebody else is on llama (`/slots` busy). The steps (`handoffs.updated`: `step` of
+`steps`):
+
+1. the transcript from the database - the user's text and its attachments' names, each
+   tool step in a line (the tool, the command or path, the start and end of its result,
+   its approval) and the answer; no reasoning; secrets masked (a key named like a token,
+   key, secret or password keeps its name, its value goes: `INFLUX_TOKEN_ADMIN=[titok
+   kihagyva]`; `Bearer`; a password in a URL) - and the machine facts (the chat, its
+   messages and runs, the presets, tool steps, files written, commands, approvals);
+2. a chat longer than 0.55 of the model's window (tokens counted as characters / 2.4) goes
+   in parts of at most 30 000 tokens (0.4 of the window when that is less), filled from the
+   end so the last one holds the newest messages; a message longer than a part goes on in
+   pieces split at line ends ("rész 2/4"); one model call writes notes of each part but the
+   last;
+3. the handoff, from the transcript, or from the notes and the last part verbatim; a
+   project chat's prompt also has the project's accepted memory (to refer to by number);
+   then the machine check: identifiers in backticks the chat does not have (with the
+   closest one it has), words in another script or English, a missing section, a code
+   block without `bash`, a starting message that copies the chat's first one (`check`,
+   `issues`);
+4. `thorough`: one fix round from those findings - kept only if it has fewer, every
+   section and most of the text (`fixed`);
+5. stored as a file of the chat's project (`file_id`, "Átadó – <chat> – <date>.md"), or
+   without a project as a note in the Notes folder "Átadók" (`note_id`; the folder is made
+   when missing, another one if the user deleted it). In a project the decisions are
+   numbered from the project's `next_decision_no` and the open items from `N` +
+   `next_open_no`; done, these move past the highest ones it used (`decision_from` ..
+   `decision_to`, `open_from` .. `open_to`).
+
+A model call that fails backs off 30 s; the third failure in a row fails it (`error`).
+`DELVE_HANDOFF_CALL_TIMEOUT_S` (1800) bounds one call. Nothing of it goes into the chat's
+Hermes session or its messages. Its big prompt pushes the chat out of the slot's cache: a
+chat continued after its handoff reads its history once cold.
 
 ### News
 

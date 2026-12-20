@@ -277,6 +277,11 @@ class Settings(BaseSettings):
     news_call_timeout_s: Annotated[float, Field(gt=0, le=600)] = Field(
         default=120.0, validation_alias=_env("DELVE_NEWS_CALL_TIMEOUT_S")
     )
+    # AT1: one model call of a handoff (a long chat's write step reads up to ~0.55 of the
+    # window cold: minutes on a slow preset). Seconds.
+    handoff_call_timeout_s: Annotated[float, Field(gt=0, le=7200)] = Field(
+        default=1800.0, validation_alias=_env("DELVE_HANDOFF_CALL_TIMEOUT_S")
+    )
     bind: str = Field(default="127.0.0.1:8700", validation_alias=_env("DELVE_BIND"))
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = Field(
         default="INFO", validation_alias=_env("DELVE_LOG_LEVEL")

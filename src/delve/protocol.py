@@ -110,6 +110,12 @@ SERVER_EVENTS: Mapping[str, frozenset[str]] = {
     # re-reads GET /api/v1/projects/{id}; what: project | memory | files | deleted; by: the
     # device's name, "agent" or "extract"; project_id null: more than one)
     "projects.updated": frozenset({"project_id", "what", "by", "updated_at"}),
+    # AT1 (API 37): a handoff was asked for, moved a step, ended or was cancelled (the app
+    # re-reads GET /api/v1/handoffs/{id}; status: queued | running | done | failed |
+    # cancelled; step of steps: the model calls done of those planned)
+    "handoffs.updated": frozenset(
+        {"id", "conversation_id", "project_id", "status", "step", "steps", "updated_at"}
+    ),
     "error": frozenset({"code", "message", "ref_id"}),
 }
 

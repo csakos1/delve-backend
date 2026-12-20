@@ -21,6 +21,7 @@ from delve.api import actions as actions_api
 from delve.api import alerts as alerts_api
 from delve.api import attachments as attachments_api
 from delve.api import devices, rest, ws
+from delve.api import handoffs as handoffs_api
 from delve.api import inbox as inbox_api
 from delve.api import jobs as jobs_api
 from delve.api import machine as machine_api
@@ -43,6 +44,7 @@ from delve.cards.ingest import CardIngester
 from delve.config import Settings, get_settings
 from delve.db.session import make_engine, make_sessionmaker, ping
 from delve.events import EventHub
+from delve.handoffs import HandoffService
 from delve.hermes.client import HermesClient, ThinkingRoute
 from delve.inbox import InboxService
 from delve.jobs import JobsService
@@ -226,6 +228,18 @@ def create_app(
         )
         app.state.projects = projects
         manager.projects = projects
+        handoffs = HandoffService(
+            sessionmaker,
+            hub,
+            llama,
+            notes=notes,
+            projects=projects,
+            active_model=system.active_model,
+            context=settings.agent_context,
+            call_timeout_s=settings.handoff_call_timeout_s,
+            wake=manager.wake,
+        )
+        app.state.handoffs = handoffs
         jobs = JobsService(sessionmaker, hub, push=push.terminal)
         app.state.jobs = jobs
         timeline = TimelineService(
@@ -285,8 +299,9 @@ def create_app(
         )  # fmt: skip
 
         async def side_work() -> bool:
-            """Between runs: a watcher's verdict first (it may be a hit), then News."""
-            return await watches.judge_one() or await news.work()
+            """Between runs: a step of a handoff first (the user asked for it - 2766), then a
+            watcher's verdict (it may be a hit), then News."""
+            return await handoffs.work() or await watches.judge_one() or await news.work()
 
         manager.side_work = side_work
         if run_worker:
@@ -378,6 +393,7 @@ def create_app(
     app.include_router(persona_api.router)
     app.include_router(notes_api.router)
     app.include_router(projects_api.router)
+    app.include_router(handoffs_api.router)
     app.include_router(news_api.router)
     app.include_router(inbox_api.router)
     app.include_router(jobs_api.router)

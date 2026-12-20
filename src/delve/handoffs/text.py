@@ -1,0 +1,591 @@
+"""What a handoff is written from and checked against (AT1, no I/O here): the transcript of a
+chat as the model reads it, the machine facts, the prompts, the parts of a long chat, and
+the check after writing.
+
+The transcript is one block per message: the user's text with its attachments' names, the
+assistant's tool steps condensed to a line each (the tool, the command or path, the start
+and end of its result) and its answer; reasoning is left out and secrets are masked. A chat
+longer than `MAP_RATIO` of the model's window goes in parts of at most `PART_TOKENS`, filled
+from the end - the final step reads the last part verbatim and the notes of the others; a
+message longer than a part goes on in pieces split at line ends (decision 2749).
+
+The check (AX9, 2748) is what a machine can see: identifiers in backticks that the chat does
+not have, words in another script or English, a missing section, a code block without
+`bash`, a starting message that copies the chat's first one.
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import re
+from collections.abc import Sequence
+from typing import Any
+
+PROMPT_VERSION = "v2"
+CHARS_PER_TOKEN = 2.4  # no tokenizer here: a careful ratio (Strata has none either)
+MAP_RATIO = 0.55  # of the model's window: above it the chat goes in parts (2746)
+PART_TOKENS = 30_000
+PART_WINDOW_RATIO = 0.4
+MAP_MAX_TOKENS = 2_500
+WRITE_MAX_TOKENS = {"brief": 3_000, "detailed": 6_000, "thorough": 6_000}
+DEPTHS = ("brief", "detailed", "thorough")
+MODES = ("new",)  # AT1b: consolidated, supplement
+MEMORY_CONTEXT_CHARS = 6_000
+FIRST_USER_CHARS = 2_000
+
+SECTIONS = (
+    "1. Cél",
+    "2. Állapot",
+    "3. Döntések",
+    "4. Elvetett / nem működött",
+    "5. Nyitott kérdések és kockázatok",
+    "6. Következő lépések",
+    "7. Hivatkozások",
+    "8. A felhasználó kérései erre a feladatra",
+    "9. Indító üzenet",
+)
+
+HANDOFF_SYSTEM = """You write handoff documents. A handoff lets someone who has never seen this
+conversation continue the work in a new chat without asking anything. The reader is
+another AI model, or the user weeks later. They will NOT see this conversation, its tool
+results or its attachments - only the project's memory and files, and this document.
+
+Rules
+1. Write only in {language}. Words in another language may appear only inside identifiers,
+   code and verbatim quotes. Use the headings exactly as given below.
+2. Keep identifiers verbatim: paths, file and function names, commands, versions, commit
+   hashes, numbers, measured values, URLs, model and preset names, error messages. Copy
+   them character by character from the conversation, never from memory. Never round,
+   translate or paraphrase them.
+3. Only what the conversation shows. If something was not verified, or the conversation
+   ends before it is known, write "(nem ellenőrzött)" or "(ismeretlen)". What the
+   conversation does not say but you conclude from it gets "(következtetés)". Never invent
+   results, commits, file contents or decisions.
+4. Separate who decided: "döntés (felhasználó)" for what the user chose or confirmed;
+   "javaslat (asszisztens)" for what was only proposed and not confirmed. Silence is not
+   confirmation. When the assistant asked something and the user did not answer, the
+   question is open (section 5). Never attribute the assistant's words, questions or
+   proposals to the user.
+5. Latest state wins: when something changed during the conversation, give the final
+   state; mention the earlier one only where knowing it prevents a mistake.
+6. Keep negative knowledge: what was tried and did not work, and why; rejected options
+   with the reason. This saves the next chat from repeating them.
+7. Dense: no greetings, no narration of how the conversation went, lists over prose, no
+   repetition across sections, nothing the next step does not need. Do not judge or
+   characterize content the user pasted (code, logs, configuration) unless the
+   conversation did.
+8. Never copy secrets (passwords, tokens, keys, codes); write "[titok kihagyva]".
+9. Commands go in ```bash blocks, one command per block, exactly as they were run or
+   should be run.
+10. Length: as long as needed to continue without the conversation, no longer
+    ({length_hint}).
+11. Output only the handoff, starting with the line "## 1. Cél" - nothing before it, no
+    analysis, no closing remarks.{project_rule}
+
+{mode_rules}
+
+Sections
+## 1. Cél
+The task, and what "done" means.
+## 2. Állapot
+What is done, what is in progress, what has not started - concretely (file, commit,
+version, measured value).
+## 3. Döntések
+Numbered; who decided (the user, or only a proposal), one line of reason each.
+## 4. Elvetett / nem működött
+What was tried and why it did not work; rejected options with the reason.
+## 5. Nyitott kérdések és kockázatok
+Numbered; unanswered questions of either side, unconfirmed proposals, risks.
+## 6. Következő lépések
+In order; the first one can be done right away; who does it, where the user said so.
+## 7. Hivatkozások
+Files, paths, commands, links, identifiers the next chat needs.
+## 8. A felhasználó kérései erre a feladatra
+The user's style, constraints and standing requests.
+## 9. Indító üzenet
+2-5 sentences: the first message of the new chat, continuing from the current state -
+what is done, what comes next, what to ask or do first. Never repeat the conversation's
+first message.
+Write "—" under a section that has nothing. Number the decisions {decisions} and the open
+items {open_items}."""
+
+PROJECT_RULE = """
+12. <project> is the project's memory, which the reader also sees: refer to an entry by its
+    number (#12) instead of repeating it, unless the conversation changed it."""
+
+MODE_RULES = {"new": "Write one self-contained handoff."}
+
+LENGTH = {
+    "brief": "typically 200-500 words",
+    "detailed": "typically 400-1500 words; a long technical conversation may need more",
+    "thorough": "typically 400-1500 words; a long technical conversation may need more",
+}
+
+MAP_PROMPT = """Below is part {i} of {n} of a long conversation. Extract notes for a later handoff:
+facts established, decisions (who decided - the user, or only proposed by the assistant),
+state changes (what was done, with identifiers copied character by character), failed
+attempts and why, questions left unanswered, the user's requests and constraints. Bullet
+points, only in {language}, no narration. A message marked "rész i/n" goes on in the next
+part. If a later part may change something, still note it - the final step keeps the
+latest."""
+
+FIX_PROMPT = """An automatic check found the problems listed in <problems> in the handoff below.
+Fix exactly these problems and change nothing else:
+- an identifier that does not occur in the conversation: use the exact identifier the
+  conversation has (the closest one is given where found), or remove it if the conversation
+  has no such thing;
+- a word in another language: write it in {language};
+- a missing section: add it, with "—" if it has nothing;
+- a starting message (section 9) that repeats the conversation's first message: rewrite it so
+  it continues from the current state.
+Keep every other line word for word. Output only the corrected handoff, starting with the
+line "## 1. Cél"."""
+
+THINK = re.compile(r"<think>.*?</think>", re.S)
+
+# --- masking ---------------------------------------------------------------------------------
+
+BEARER = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}")
+# a key whose name holds a secret word, then = or :, then the value - the name stays, so the
+# handoff can still say which setting it was: INFLUX_TOKEN_ADMIN=[titok kihagyva] (N1187)
+SECRET_KV = re.compile(
+    r"(?i)\b([A-Za-z0-9_.-]*(?:api[_-]?key|token|secret|passw(?:or)?d|passwd|pwd|"
+    r"private[_-]?key|access[_-]?key|credential|jelsz[óo])[A-Za-z0-9_.-]*)"
+    r"(\s*[=:]\s*)(['\"]?)([^\s'\"]{6,})\3"
+)
+URL_CRED = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^\s:/@]+):([^\s@/]{3,})@")
+HIDDEN = "[titok kihagyva]"
+
+
+def _kv(m: re.Match[str]) -> str:
+    value = m.group(4)
+    if value.isdigit() or value.startswith("[titok"):  # max_tokens=250000 is not a secret
+        return m.group(0)
+    return f"{m.group(1)}{m.group(2)}{HIDDEN}"
+
+
+def mask(text: str | None) -> str:
+    out = BEARER.sub(f"Bearer {HIDDEN}", text or "")
+    out = URL_CRED.sub(rf"\1:{HIDDEN}@", out)
+    return SECRET_KV.sub(_kv, out)
+
+
+def clip(text: str | None, head: int, tail: int) -> str:
+    text = text or ""
+    if len(text) <= head + tail + 40:
+        return text
+    return text[:head] + f"\n… [{len(text) - head - tail} karakter kihagyva] …\n" + text[-tail:]
+
+
+# --- the transcript --------------------------------------------------------------------------
+
+
+def _when(value: str | None) -> str:
+    return (value or "")[:16].replace("T", " ")
+
+
+def step_line(t: dict[str, Any]) -> str:
+    tool = t.get("tool") or "?"
+    prev = mask((t.get("preview") or "").strip().replace("\n", " ⏎ "))
+    raw = t.get("result_raw")
+    if raw is None and t.get("result") is not None:
+        raw = json.dumps(t["result"], ensure_ascii=False)
+    res = mask(clip((raw or "").strip(), 500, 300))
+    appr = t.get("approval") or {}
+    a = f" · approval: {appr.get('status')}/{appr.get('choice')}" if appr else ""
+    line = f"  ↳ tool {tool} [{t.get('status')}{a}]: {clip(prev, 400, 100)}"
+    if res:
+        line += "\n    result: " + res.replace("\n", "\n    ")
+    return line
+
+
+def attachment_names(m: dict[str, Any]) -> list[str]:
+    return [f.get("name") or f.get("filename") or "?" for f in (m.get("attachments") or [])]
+
+
+def build_transcript(msgs: Sequence[dict[str, Any]]) -> list[str]:
+    """One block per message (`messages_with_steps` shapes): no reasoning, steps condensed."""
+    blocks = []
+    for m in msgs:
+        role = m.get("role")
+        when = _when(m.get("created_at"))
+        text = mask(m.get("content"))
+        if role == "user":
+            block = f"### [user · {when}]\n{text}"
+            files = attachment_names(m)
+            if files:
+                block += "\n(attachments: " + ", ".join(files) + ")"
+        elif role == "assistant":
+            st = m.get("status")
+            steps = [step_line(t) for t in (m.get("tool_steps") or [])]
+            block = f"### [assistant · {when}" + (f" · {st}" if st and st != "final" else "") + "]"
+            if steps:
+                block += "\n" + "\n".join(steps)
+            if text:
+                block += "\n" + text
+        else:
+            if not text:
+                continue
+            block = f"### [{role} · {when}]\n{text}"
+        blocks.append(block)
+    return blocks
+
+
+def first_user_text(msgs: Sequence[dict[str, Any]]) -> str:
+    for m in msgs:
+        if m.get("role") == "user" and (m.get("content") or "").strip():
+            return mask(m["content"])[:FIRST_USER_CHARS]
+    return ""
+
+
+WRITE_TOOLS = re.compile(r"write|patch|edit|replace")
+SHELL_TOOLS = ("terminal", "shell", "bash", "process")
+
+
+def build_facts(
+    conv: dict[str, Any],
+    msgs: Sequence[dict[str, Any]],
+    runs: Sequence[dict[str, Any]],
+    project: str | None,
+) -> str:
+    """The machine facts (5.5): written from the database, not by the model; the model gets
+    them as `<facts>` and the document ends with them."""
+    models: dict[str, int] = {}
+    for r in runs:
+        label = r.get("preset") or r.get("model")
+        if label:
+            models[label] = models.get(label, 0) + 1
+    steps = [t for m in msgs for t in (m.get("tool_steps") or [])]
+    by_tool: dict[str, int] = {}
+    for t in steps:
+        name = t.get("tool") or "?"
+        by_tool[name] = by_tool.get(name, 0) + 1
+    writes = [mask((t.get("preview") or "").strip())[:160] for t in steps
+              if WRITE_TOOLS.search(t.get("tool") or "")]  # fmt: skip
+    cmds = [mask((t.get("preview") or "").strip().replace("\n", " ⏎ "))[:200] for t in steps
+            if (t.get("tool") or "") in SHELL_TOOLS]  # fmt: skip
+    appr = [t.get("approval") for t in steps if t.get("approval")]
+    files = [n for m in msgs for n in attachment_names(m)]
+    tokens_in = sum(int(((r.get("usage") or {}).get("input_tokens")) or 0) for r in runs)
+    tokens_out = sum(int(((r.get("usage") or {}).get("output_tokens")) or 0) for r in runs)
+    lines = [
+        f"- chat: {conv.get('title') or '(untitled)'} · id {conv.get('id')}"
+        + (f" · project {project}" if project else ""),
+        f"- first message: {msgs[0].get('created_at') if msgs else '-'} · last: "
+        f"{msgs[-1].get('created_at') if msgs else '-'}",
+        f"- messages: {sum(1 for m in msgs if m.get('role') == 'user')} user, "
+        f"{sum(1 for m in msgs if m.get('role') == 'assistant')} assistant · runs: {len(runs)}",
+        f"- tokens: in {tokens_in}, out {tokens_out}",
+        "- models (runs): " + (", ".join(f"{k} ×{v}" for k, v in models.items()) or "-"),
+        "- tool steps: " + (", ".join(f"{k} ×{v}" for k, v in sorted(by_tool.items())) or "-"),
+        "- attachments: " + (", ".join(files) or "-"),
+        f"- approvals: {len(appr)}"
+        + (" (" + ", ".join(f"{x.get('status')}/{x.get('choice')}" for x in appr[:20]) + ")"
+           if appr else ""),
+    ]  # fmt: skip
+    if writes:
+        lines.append("- files written or edited by the agent:")
+        lines += [f"  - {w}" for w in writes[:40]]
+    if cmds:
+        lines.append(f"- commands run ({len(cmds)}; the last 40):")
+        lines += [f"  - `{c}`" for c in cmds[-40:]]
+    return "\n".join(lines)
+
+
+def tokens_of(text: str) -> int:
+    return int(len(text) / CHARS_PER_TOKEN)
+
+
+# --- parts -----------------------------------------------------------------------------------
+
+
+def split_block(block: str, max_chars: int, edge_room: int = 0) -> list[str]:
+    """A message longer than a part goes on in pieces split at line ends, filled from the
+    end; `edge_room`: what is left of the part being filled, for the last piece."""
+    if len(block) <= max_chars:
+        return [block]
+    head, _, body = block.partition("\n")
+    room = max(1000, max_chars - len(head) - 40)
+    edge = max(1000, edge_room - len(head) - 40) if edge_room else room
+    lines: list[str] = []
+    for ln in body.split("\n"):  # a single line longer than a part is cut into pieces
+        while len(ln) > room:
+            lines.append(ln[:room])
+            ln = ln[room:]
+        lines.append(ln)
+    pieces: list[list[str]] = []
+    cur: list[str] = []
+    size = 0
+    for ln in reversed(lines):
+        if cur and size + len(ln) + 1 > (edge if not pieces else room):
+            pieces.append(cur)
+            cur, size = [], 0
+        cur.insert(0, ln)
+        size += len(ln) + 1
+    if cur:
+        pieces.append(cur)
+    pieces.reverse()
+    n = len(pieces)
+    label = head[:-1] if head.endswith("]") else head + " ["
+    return [f"{label} · rész {i}/{n}]\n" + "\n".join(p) for i, p in enumerate(pieces, 1)]
+
+
+def chunks_of(blocks: Sequence[str], max_chars: int) -> list[str]:
+    """Parts of at most `max_chars`, filled from the end: the last part holds as many of
+    the newest messages as fit."""
+    out: list[list[str]] = []
+    cur: list[str] = []
+    size = 0
+    for block in reversed(blocks):
+        left = max_chars - size
+        pieces = split_block(block, max_chars, left if cur and left > max_chars // 5 else 0)
+        for b in reversed(pieces):
+            if cur and size + len(b) + 2 > max_chars:
+                out.append(cur)
+                cur, size = [], 0
+            cur.insert(0, b)
+            size += len(b) + 2
+    if cur:
+        out.append(cur)
+    return ["\n\n".join(c) for c in reversed(out)]
+
+
+def part_chars(ctx: int) -> int:
+    """How long a part may be for a model of `ctx` tokens."""
+    return int(min(PART_TOKENS, int(PART_WINDOW_RATIO * ctx)) * CHARS_PER_TOKEN)
+
+
+def needs_parts(transcript: str, ctx: int) -> bool:
+    return tokens_of(transcript) > int(MAP_RATIO * ctx)
+
+
+# --- prompts ---------------------------------------------------------------------------------
+
+
+def numbering(decision_from: int | None, open_from: int | None) -> tuple[str, str]:
+    d = f"from {decision_from}. on ({decision_from}., {decision_from + 1}., ...)" \
+        if decision_from else "1., 2., ..."  # fmt: skip
+    o = f"from N{open_from} on (N{open_from}, N{open_from + 1}, ...)" \
+        if open_from else "N1, N2, ..."  # fmt: skip
+    return d, o
+
+
+def system_prompt(
+    depth: str,
+    language: str,
+    *,
+    mode: str = "new",
+    decision_from: int | None = None,
+    open_from: int | None = None,
+    with_project: bool = False,
+) -> str:
+    d, o = numbering(decision_from, open_from)
+    return HANDOFF_SYSTEM.format(
+        language=language, length_hint=LENGTH[depth], mode_rules=MODE_RULES[mode],
+        decisions=d, open_items=o, project_rule=PROJECT_RULE if with_project else "",
+    )  # fmt: skip
+
+
+def memory_context(name: str, entries: Sequence[tuple[int, str, str]]) -> str:
+    """The project's accepted memory for the prompt: `#no kind: text`, newest first, up to
+    `MEMORY_CONTEXT_CHARS`."""
+    lines: list[str] = []
+    size = 0
+    for no, kind, text in entries:
+        line = f"#{no} {kind}: {text}"
+        if size + len(line) > MEMORY_CONTEXT_CHARS:
+            lines.append(f"(+{len(entries) - len(lines)} more)")
+            break
+        lines.append(line)
+        size += len(line) + 1
+    body = "\n".join(lines) or "—"
+    return f'<project name="{name}">\n{body}\n</project>\n\n'
+
+
+def user_prompt(facts: str, source_tag: str, source: str, project: str = "") -> str:
+    return (
+        f"{project}<facts>\n{facts}\n</facts>\n\n<{source_tag}>\n{source}\n</{source_tag}>\n\n"
+        "Write the handoff now."
+    )
+
+
+def map_prompt(i: int, n: int, language: str) -> str:
+    return MAP_PROMPT.format(i=i, n=n, language=language)
+
+
+def fix_prompt(language: str) -> str:
+    return FIX_PROMPT.format(language=language)
+
+
+def answer_text(answer: dict[str, Any]) -> tuple[str, str | None, dict[str, int]]:
+    """(text without reasoning, finish_reason, token counts) of a chat completion."""
+    choice = (answer.get("choices") or [{}])[0]
+    msg = choice.get("message") or {}
+    usage = answer.get("usage") or {}
+    timings = answer.get("timings") or {}
+    tokens = {
+        "prompt_tokens": int(usage.get("prompt_tokens") or timings.get("prompt_n") or 0),
+        "completion_tokens": int(usage.get("completion_tokens") or timings.get("predicted_n") or 0),
+    }
+    return THINK.sub("", msg.get("content") or "").strip(), choice.get("finish_reason"), tokens
+
+
+# --- the check -------------------------------------------------------------------------------
+
+FENCE = re.compile(r"```[^\n]*\n.*?```", re.S)
+FENCE_OPEN = re.compile(r"^```([^\n`]*)$", re.M)
+INLINE = re.compile(r"`([^`\n]{2,200})`")
+QUOTED = re.compile(r"„[^”\n]*”|\"[^\"\n]*\"|“[^”\n]*”")
+IDENT_HINT = re.compile(r"[/=_:.\\]|\d|^-|[a-z]-[a-z0-9]|[A-Z]{2,}_")
+FOREIGN = re.compile(
+    r"[\u0400-\u04ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]+"
+)
+ENGLISH = re.compile(
+    r"(?i)(?<![\w/.-])(the|and|said|with|which|were|was|would|should|from|that|this|there|"
+    r"their|been|because|however|also|into|than)(?![\w/.-])"
+)
+SPLIT_TOK = re.compile(r"[\s`'\"()<>\[\]{};|]+")
+HEADING = re.compile(r"(?m)^#{1,3}\s*1\.")
+
+
+def fold(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def cut_preamble(text: str) -> tuple[str, int]:
+    """Text before the first "## 1." goes (an analysis nobody asked for)."""
+    m = HEADING.search(text)
+    if not m or m.start() == 0:
+        return text, 0
+    return text[m.start() :], m.start()
+
+
+def section(text: str, no: int) -> str:
+    m = re.search(rf"(?ms)^#{{1,3}}\s*{no}\.[^\n]*\n(.*?)(?=^#{{1,3}}\s*\d+\.|\Z)", text)
+    return m.group(1).strip() if m else ""
+
+
+def _source_tokens(source: str) -> list[str]:
+    toks: set[str] = set()
+    for t in SPLIT_TOK.split(source):
+        t = t.strip(".:,")
+        if 3 <= len(t) <= 120 and IDENT_HINT.search(t):
+            toks.add(t)
+            toks.update(p for p in re.split(r"[,;]", t) if len(p) >= 3)
+    return sorted(toks)
+
+
+def post_check(text: str, source: str, first_user: str = "") -> dict[str, Any]:
+    """The machine check of a handoff against the (masked) chat it was written from."""
+    issues: list[dict[str, Any]] = []
+    src = fold(source)
+    src_lower = src.lower()
+    prose = FENCE.sub(" ", text)
+    seen: set[str] = set()
+    tokens: list[str] | None = None
+    for m in INLINE.finditer(prose):
+        v = m.group(1).strip()
+        if v in seen or len(v) < 3 or "titok kihagyva" in v or "…" in v or "..." in v:
+            continue
+        seen.add(v)
+        if not IDENT_HINT.search(v):
+            continue
+        cands = [c for c in {v, v.rstrip("/.,;:"), v.strip("'\"")} if c]
+        if any(fold(c) in src for c in cands) or any(fold(c).lower() in src_lower for c in cands):
+            continue
+        if tokens is None:
+            tokens = _source_tokens(source)
+        near = difflib.get_close_matches(v, tokens, n=1, cutoff=0.75)
+        issues.append({"kind": "identifier", "value": v, "closest": near[0] if near else None})
+    plain = QUOTED.sub(" ", INLINE.sub(" ", prose))
+    for m in FOREIGN.finditer(plain):
+        if m.group(0) not in source:
+            issues.append({"kind": "foreign_script", "value": m.group(0)})
+    words: dict[str, int] = {}
+    for m in ENGLISH.finditer(plain):
+        w = m.group(1).lower()
+        words[w] = words.get(w, 0) + 1
+    if words:
+        issues.append({
+            "kind": "english", "value": ", ".join(f"{k}×{n}" for k, n in sorted(words.items()))
+        })  # fmt: skip
+    for i, name in enumerate(SECTIONS, 1):
+        if not re.search(rf"(?m)^#{{1,3}}\s*{i}\.", text):
+            issues.append({"kind": "section_missing", "value": f"## {name}"})
+    opening = [m.group(1).strip() for m in FENCE_OPEN.finditer(text)][0::2]
+    bare = sum(1 for lang in opening if lang == "")
+    if bare:
+        issues.append({"kind": "fence_no_bash", "value": str(bare)})
+    if first_user:
+        start = " ".join(re.findall(r"\w+", section(text, 9).lower()))
+        fu = re.findall(r"\w+", first_user.lower())
+        shingles = {" ".join(fu[i : i + 6]) for i in range(max(0, len(fu) - 5))}
+        hits = sum(1 for sh in shingles if sh and sh in start)
+        if shingles and hits >= max(2, len(shingles) // 4):
+            issues.append({"kind": "start_copies_first", "value": f"{hits}/{len(shingles)}"})
+    kinds: dict[str, int] = {}
+    for it in issues:
+        kinds[it["kind"]] = kinds.get(it["kind"], 0) + 1
+    return {"issues": issues, "kinds": kinds, "count": len(issues)}
+
+
+def problems_text(check: dict[str, Any]) -> str:
+    out = []
+    for it in check["issues"]:
+        kind, value = it["kind"], it["value"]
+        if kind == "identifier":
+            near = (f"; the closest in the conversation: `{it['closest']}`" if it.get("closest")
+                    else "; the conversation has nothing close")  # fmt: skip
+            out.append(f"- `{value}` does not occur in the conversation{near}")
+        elif kind == "foreign_script":
+            out.append(f"- words in another script: {value}")
+        elif kind == "english":
+            out.append(f"- English words outside code and quotes: {value}")
+        elif kind == "section_missing":
+            out.append(f"- missing section: {value}")
+        elif kind == "start_copies_first":
+            out.append("- section 9 repeats the conversation's first message")
+    return "\n".join(out)
+
+
+def fix_wanted(check: dict[str, Any]) -> bool:
+    """Only what a fix round can mend (a bare code fence is not worth a model call)."""
+    return any(it["kind"] != "fence_no_bash" for it in check["issues"])
+
+
+def fix_kept(before: dict[str, Any], after: dict[str, Any], old: str, new: str) -> bool:
+    """A fix round is kept only if it has fewer findings, every section and most of the
+    text (decision 2772)."""
+    return (
+        after["count"] < before["count"]
+        and "section_missing" not in after["kinds"]
+        and len(new) > 0.6 * len(old)
+    )
+
+
+# --- numbers used (AX3) ----------------------------------------------------------------------
+
+DECISION_NO = re.compile(r"(?m)^\s*(?:[-*]\s*)?\**(\d{1,6})\.\**\s")
+OPEN_NO = re.compile(r"\bN(\d{1,6})\b")
+
+
+def numbers_used(text: str) -> tuple[int | None, int | None]:
+    """The highest decision number in section 3 and open-item number in section 5."""
+    ds = [int(x) for x in DECISION_NO.findall(section(text, 3))]
+    os_ = [int(x) for x in OPEN_NO.findall(section(text, 5))]
+    return (max(ds) if ds else None), (max(os_) if os_ else None)
+
+
+def document(title: str, meta: str, text: str, facts: str, check: dict[str, Any]) -> str:
+    """The stored handoff: the model's text, a line of the check's findings if any, and the
+    machine facts as written here."""
+    warn = ""
+    if check.get("issues"):
+        warn = "\n\n> **Gépi ellenőrzés:** " + "; ".join(
+            f"{it['kind']}: {it['value']}" for it in check["issues"][:12]
+        )
+    return (
+        f"# Átadó – {title}\n\n*{meta}*{warn}\n\n{text.strip()}\n\n---\n\n"
+        f"## Melléklet: Gépi adatok\n\n{facts}\n"
+    )

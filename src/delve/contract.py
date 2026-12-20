@@ -326,6 +326,7 @@ def shapes() -> dict[str, Any]:
         **_alert_shapes(),
         **_notes_shapes(),
         **_projects_shapes(),
+        **_handoffs_shapes(),
         "stats_gpu": {
             **_keys({"index": 0, "name": "n"}),
             "power": "stats_series",
@@ -665,6 +666,55 @@ def _projects_shapes() -> dict[str, Any]:
         "project_memory_patch": fields(MemoryPatch),
         "project_link_in": fields(LinkBody),
         "project_file_patch": fields(FilePatch),
+    }
+
+
+def _handoffs_shapes() -> dict[str, Any]:
+    """AT1 (API 37). POST /api/v1/conversations/{id}/handoff handoff_in (all optional: depth
+    brief | detailed | thorough, default detailed; mode new; language, default Hungarian)
+    -> 202 handoff (queued; 404 not_found, 409 handoff_running | empty_chat). It is
+    written between runs, one model call a step (handoffs.updated: step of steps): the
+    transcript up to the newest message at the request, in parts when it is long (parts:
+    how many, null for one), then the handoff, then the machine check (check: count, kinds -
+    identifier | foreign_script | english | section_missing | fence_no_bash |
+    start_copies_first); thorough adds one fix round from the findings (fixed: kept,
+    before, after). Done, it is stored: file_id (a file of the chat's project) or note_id
+    (a note in the Notes folder "Átadók"); decision_from..decision_to and
+    open_from..open_to: the numbers it gave in its project (the project's next ones move
+    past them). GET /api/v1/handoffs?conversation_id=&project_id=&limit= -> handoffs (the
+    newest first); GET /api/v1/handoffs/{id} -> handoff_detail (text: the model's
+    Markdown, null until done; facts: the machine facts the document ends with; issues:
+    the check's findings - kind, value, closest; times: one per step - step, preset, s,
+    prompt_tokens, completion_tokens); POST /api/v1/handoffs/{id}/cancel -> handoff (409
+    not_open). status: queued | running | done | failed | cancelled; error: why it failed,
+    or where it could not be stored."""
+    from delve.api.handoffs import HandoffNew
+    from delve.db.models import Handoff
+    from delve.handoffs import handoff_out
+
+    row = Handoff(
+        id=uuid.UUID(int=20), conversation_id="c", status="queued", depth="detailed",
+        mode="new", language="Hungarian", upto_message_id=1, step=0, steps=0, failures=0,
+        created_by="d", created_at=_T, updated_at=_T, check={"count": 0, "kinds": {}},
+        work={"parts": 2, "fixed": {"kept": True, "before": 1, "after": 0}},
+    )  # fmt: skip
+    handoff = _keys(handoff_out(row))
+    handoff["check"]["kinds"] = "object"
+    return {
+        "handoffs": {"data": "handoff[]", "updated_at": True},
+        "handoff": handoff,
+        "handoff_detail": {
+            "handoff": "handoff",
+            "text": True,
+            "facts": True,
+            "issues": "handoff_issue[]",
+            "times": "handoff_time[]",
+        },
+        "handoff_issue": _keys({"kind": 1, "value": 1, "closest": 1}),
+        "handoff_time": _keys(
+            dict.fromkeys(("step", "preset", "s", "prompt_tokens", "completion_tokens"), 1)
+        ),
+        "handoff_in": _keys(dict.fromkeys(HandoffNew.model_fields, 1)),
     }
 
 

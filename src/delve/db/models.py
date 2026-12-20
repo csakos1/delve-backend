@@ -873,6 +873,9 @@ class Project(Base):
     machine_path: Mapped[str | None] = mapped_column(Text)
     position: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     memory_no: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    # AX3 (AT1): the numbers the project's next handoff gives its decisions and open items
+    next_decision_no: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
+    next_open_no: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))
     archived_at: Mapped[datetime | None] = mapped_column(TZ)
     created_at: Mapped[datetime] = _now()
     updated_at: Mapped[datetime] = _now()
@@ -978,3 +981,79 @@ class ProjectAgentEvent(Base):
     at: Mapped[datetime] = _now()
 
     __table_args__ = (Index(None, "at"),)
+
+
+HANDOFF_STATUSES = ("queued", "running", "done", "failed", "cancelled")
+HANDOFF_DEPTHS = ("brief", "detailed", "thorough")
+HANDOFF_MODES = ("new", "consolidated", "supplement")
+
+
+class Handoff(Base):
+    """A handoff document (AT1, `delve.handoffs`): written from a chat's transcript up to
+    `upto_message_id` by the loaded model, between runs, one model call a step (decision
+    2766). `work` holds what the steps made so far (the parts' size, the notes of a long
+    chat, the draft before the fix round), so a restart goes on from there. Done, `text` is
+    the model's text and `facts` the machine facts; the document is stored as a project
+    file (`file_id`) or, without a project, as a note in the Notes folder of handoffs
+    (`note_id`). `decision_from`..`decision_to`, `open_from`..`open_to`: the numbers it
+    used (AX3). `previous_id`: the handoff the chat started from; `continued_in`: the chat
+    that went on from it (AT1c)."""
+
+    __tablename__ = "handoffs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("projects.id", ondelete="SET NULL")
+    )
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default=sql_text("'queued'"))
+    depth: Mapped[str] = mapped_column(Text, nullable=False, server_default=sql_text("'detailed'"))
+    mode: Mapped[str] = mapped_column(Text, nullable=False, server_default=sql_text("'new'"))
+    language: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=sql_text("'Hungarian'")
+    )
+    upto_message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    step: Mapped[int] = mapped_column(Integer, nullable=False, server_default=sql_text("0"))
+    steps: Mapped[int] = mapped_column(Integer, nullable=False, server_default=sql_text("0"))
+    work: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    text: Mapped[str | None] = mapped_column(Text)
+    facts: Mapped[str | None] = mapped_column(Text)
+    check: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    transcript_tokens: Mapped[int | None] = mapped_column(Integer)
+    file_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("project_files.id", ondelete="SET NULL")
+    )
+    note_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("notes.id", ondelete="SET NULL")
+    )
+    previous_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("handoffs.id", ondelete="SET NULL")
+    )
+    continued_in: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("conversations.id", ondelete="SET NULL")
+    )
+    decision_from: Mapped[int | None] = mapped_column(Integer)
+    decision_to: Mapped[int | None] = mapped_column(Integer)
+    open_from: Mapped[int | None] = mapped_column(Integer)
+    open_to: Mapped[int | None] = mapped_column(Integer)
+    times: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB)
+    failures: Mapped[int] = mapped_column(Integer, nullable=False, server_default=sql_text("0"))
+    error: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[str] = mapped_column(Text, nullable=False, server_default=sql_text("''"))
+    created_at: Mapped[datetime] = _now()
+    updated_at: Mapped[datetime] = _now()
+    started_at: Mapped[datetime | None] = mapped_column(TZ)
+    finished_at: Mapped[datetime | None] = mapped_column(TZ)
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued','running','done','failed','cancelled')", name="status"
+        ),
+        CheckConstraint("depth IN ('brief','detailed','thorough')", name="depth"),
+        CheckConstraint("mode IN ('new','consolidated','supplement')", name="mode"),
+        Index(None, "conversation_id"),
+        Index(None, "project_id"),
+        Index(None, "status", "created_at"),
+    )

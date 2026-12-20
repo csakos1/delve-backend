@@ -47,6 +47,7 @@ EXPECTED_TABLES = {
     "project_memory",
     "project_files",
     "project_agent_events",
+    "handoffs",  # AT1
 }
 
 

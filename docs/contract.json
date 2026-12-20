@@ -1,5 +1,5 @@
 {
-  "api_revision": 36,
+  "api_revision": 37,
   "rest": [
     {
       "method": "GET",
@@ -92,6 +92,11 @@
       "query": []
     },
     {
+      "method": "POST",
+      "path": "/api/v1/conversations/{conversation_id}/handoff",
+      "query": []
+    },
+    {
       "method": "GET",
       "path": "/api/v1/conversations/{conversation_id}/messages",
       "query": [
@@ -146,6 +151,25 @@
     {
       "method": "POST",
       "path": "/api/v1/devices/register",
+      "query": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/handoffs",
+      "query": [
+        "conversation_id",
+        "limit",
+        "project_id"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/handoffs/{handoff_id}",
+      "query": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/handoffs/{handoff_id}/cancel",
       "query": []
     },
     {
@@ -1775,6 +1799,73 @@
       "name": true,
       "summary": true
     },
+    "handoffs": {
+      "data": "handoff[]",
+      "updated_at": true
+    },
+    "handoff": {
+      "chars": true,
+      "check": {
+        "count": true,
+        "kinds": "object"
+      },
+      "continued_in": true,
+      "conversation_id": true,
+      "created_at": true,
+      "created_by": true,
+      "decision_from": true,
+      "decision_to": true,
+      "depth": true,
+      "error": true,
+      "file_id": true,
+      "finished_at": true,
+      "fixed": {
+        "after": true,
+        "before": true,
+        "kept": true
+      },
+      "id": true,
+      "language": true,
+      "mode": true,
+      "note_id": true,
+      "open_from": true,
+      "open_to": true,
+      "parts": true,
+      "presets": true,
+      "previous_id": true,
+      "project_id": true,
+      "started_at": true,
+      "status": true,
+      "step": true,
+      "steps": true,
+      "total_s": true,
+      "transcript_tokens": true,
+      "updated_at": true
+    },
+    "handoff_detail": {
+      "handoff": "handoff",
+      "text": true,
+      "facts": true,
+      "issues": "handoff_issue[]",
+      "times": "handoff_time[]"
+    },
+    "handoff_issue": {
+      "closest": true,
+      "kind": true,
+      "value": true
+    },
+    "handoff_time": {
+      "completion_tokens": true,
+      "preset": true,
+      "prompt_tokens": true,
+      "s": true,
+      "step": true
+    },
+    "handoff_in": {
+      "depth": true,
+      "language": true,
+      "mode": true
+    },
     "stats_gpu": {
       "index": true,
       "name": true,
@@ -1940,6 +2031,15 @@
         "code",
         "message",
         "ref_id"
+      ],
+      "handoffs.updated": [
+        "conversation_id",
+        "id",
+        "project_id",
+        "status",
+        "step",
+        "steps",
+        "updated_at"
       ],
       "health.status": [
         "hermes",

@@ -92,7 +92,7 @@ def pg_url() -> str:
 # --- database fixtures for the run manager / API tests --------------------------------
 
 TABLES = (
-    "project_agent_events, project_files, project_memory, projects, "
+    "handoffs, project_agent_events, project_files, project_memory, projects, "
     "notes, note_folders, note_agent_events, "
     "alerts, timeline_events, inbox_done, news_items, news_sources, news_topics, news_batches, "
     "watch_items, watches, gpu_samples, push_log, devices, system_state, schedules, "

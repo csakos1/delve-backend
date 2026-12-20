@@ -1,0 +1,546 @@
+"""Handoffs (AT1): the text side (masking, parts, the check, the numbers used) and the
+service - a request, the steps between runs, the long chat in parts, the fix round, where a
+finished one is stored, the project's numbers, failures, cancelling - and the API."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from delve.db.models import (
+    Conversation,
+    Handoff,
+    Message,
+    Note,
+    NoteFolder,
+    Project,
+    ProjectFile,
+    ProjectMemory,
+    Run,
+    SystemState,
+    ToolStep,
+)
+from delve.events import EventHub
+from delve.handoffs import FOLDER_ID, HandoffError, HandoffService
+from delve.handoffs import text as tx
+from delve.llama import LlamaClient
+from delve.notes import NotesService
+from delve.projects import ProjectService
+
+from .fake_hermes import FakeHermes, StreamingASGITransport
+from .fake_llama import FakeLlama
+from .test_api import auth, chat, hello
+
+pg = pytest.mark.pg
+
+NOW = datetime(2026, 12, 20, 22, 0, tzinfo=UTC)
+P1 = uuid.UUID("018f0000-0000-7000-8000-00000000e001")
+# made-up secrets, built here so that a secret scanner does not take the source for a leak
+FAKE = "pXq3Lm8v" + "Rt2WsYz7" + "Kd4Nf6Hj"
+FAKE_PROSE = "7Qd9vLm2" + "Xs8RkT4w"
+
+GOOD = """## 1. Cél
+A `thermo-logger.service` javítása.
+## 2. Állapot
+- commit `a91d3b7`, `interval_s = 30`.
+## 3. Döntések
+5. döntés (felhasználó): 4 °C a határ.
+6. döntés (felhasználó): a push vár.
+## 4. Elvetett / nem működött
+—
+## 5. Nyitott kérdések és kockázatok
+N7. `offset_c = -0.8` – javaslat (asszisztens), nincs válasz.
+## 6. Következő lépések
+```bash
+cd ~/src/pi-thermo && git push
+```
+## 7. Hivatkozások
+- `28-3c01d607e3aa`
+## 8. A felhasználó kérései erre a feladatra
+—
+## 9. Indító üzenet
+A riasztás kész, a push vár; első lépés a Grafana-token.
+"""
+
+
+# --- the text side -------------------------------------------------------------------------
+
+
+def test_mask_keeps_the_key_and_hides_the_value() -> None:
+    text = (
+        "INFLUX_TOKEN_ADMIN=" + FAKE + "\napi_key: 'zzzzzzzz'\n"
+        "https://admin:Kert2026@pi.local/x\nAuthorization: Bearer abcdefghijklmnopqrstu\n"
+        "jelszó: Kert2026x\nmax_tokens=250000\nauthor: csakos1\n"
+        "a régi tokenje ez volt: " + FAKE_PROSE
+    )
+    out = tx.mask(text)
+    assert "INFLUX_TOKEN_ADMIN=[titok kihagyva]" in out
+    assert "api_key: [titok kihagyva]" in out
+    assert "https://admin:[titok kihagyva]@pi.local/x" in out
+    assert "Bearer [titok kihagyva]" in out
+    assert "jelszó: [titok kihagyva]" in out
+    assert "max_tokens=250000" in out and "author: csakos1" in out
+    assert FAKE_PROSE in out  # prose: the model's rule 8, not the mask
+    for secret in (FAKE[:8], "zzzzzzzz", "Kert2026@", "abcdefghijklmnop", "Kert2026x"):
+        assert secret not in out
+
+
+def _chat(n_short: int, paste: int) -> list[str]:
+    blocks = [f"### [user · 2026-12-20 10:{i:02d}]\nrövid üzenet {i}" for i in range(n_short)]
+    blocks.append(
+        "### [user · 2026-12-20 11:00]\n"
+        + "\n".join(f"log sor {i} " + "x" * 60 for i in range(paste))
+    )
+    blocks += [f"### [assistant · 2026-12-20 12:{i:02d}]\nválasz {i}" for i in range(5)]
+    return blocks
+
+
+def test_parts_lose_nothing_and_the_last_one_is_full() -> None:
+    blocks = _chat(40, 3000)  # one paste of ~200K characters
+    max_chars = 30_000
+    parts = tx.chunks_of(blocks, max_chars)
+    assert all(len(p) <= max_chars for p in parts)
+    joined = "\n".join(parts)
+    lines = [ln for b in blocks for ln in b.split("\n")[1:] if ln]
+    assert all(ln in joined for ln in lines)
+    assert len(parts[-1]) > max_chars // 2  # the newest messages and the paste's end
+    assert "válasz 4" in parts[-1]
+    assert "· rész 1/" in joined and "### [user · 2026-12-20 11:00 · rész" in parts[-1]
+
+
+def test_a_short_chat_is_one_part() -> None:
+    assert tx.chunks_of(_chat(3, 10), 30_000) == ["\n\n".join(_chat(3, 10))]
+    assert not tx.needs_parts("x" * 1000, 65_536)
+    assert tx.needs_parts("x" * int(0.56 * 65_536 * tx.CHARS_PER_TOKEN), 65_536)
+
+
+def test_the_check_finds_what_a_machine_can_see() -> None:
+    source = (
+        "### [user · 2026-12-18 19:02]\nA pi-thermo logger a frissítés óta nem ír az "
+        "InfluxDB-be. A Pi: pi-thermo.local, a szolgáltatás thermo-logger.service.\n"
+        "Beírtam: `dtoverlay=w1-gpio,gpiopin=17`, commit a91d3b7, interval_s = 30, "
+        "28-3c01d607e3aa, cd ~/src/pi-thermo && git push"
+    )
+    bad = (
+        GOOD.replace("`interval_s = 30`", "`dtoverlay=w1-gpio,griopin=17` 以及")
+        .replace("—\n## 5.", "the user said so\n## 5.")
+        .replace("## 8. A felhasználó kérései erre a feladatra\n—\n", "")
+        .replace(
+            "A riasztás kész, a push vár; első lépés a Grafana-token.",
+            "A pi-thermo logger a frissítés óta nem ír az InfluxDB-be. A Pi: pi-thermo.local.",
+        )
+    )
+    first = tx.first_user_text([{"role": "user", "content": source.split("\n", 1)[1]}])
+    check = tx.post_check(bad, source, first)
+    kinds = check["kinds"]
+    assert kinds.get("identifier") == 2  # griopin, and offset_c (not in this source)
+    near = {i["value"]: i["closest"] for i in check["issues"] if i["kind"] == "identifier"}
+    assert near["dtoverlay=w1-gpio,griopin=17"] == "dtoverlay=w1-gpio,gpiopin=17"
+    assert kinds.get("foreign_script") == 1
+    assert kinds.get("english") == 1
+    assert kinds.get("section_missing") == 1
+    assert kinds.get("start_copies_first") == 1
+    assert "closest in the conversation: `dtoverlay=w1-gpio,gpiopin=17`" in tx.problems_text(check)
+    good = tx.post_check(GOOD, source + " offset_c = -0.8", "")
+    assert good["count"] == 0, good
+
+
+def test_preamble_numbers_and_the_fix_rule() -> None:
+    text, cut = tx.cut_preamble("Here is my analysis.\n\n" + GOOD)
+    assert text == GOOD and cut > 0
+    assert tx.cut_preamble(GOOD) == (GOOD, 0)
+    assert tx.numbers_used(GOOD) == (6, 7)
+    before = {"count": 3, "kinds": {"identifier": 3}, "issues": []}
+    assert tx.fix_kept(before, {"count": 1, "kinds": {"identifier": 1}}, "x" * 100, "x" * 90)
+    assert not tx.fix_kept(before, {"count": 1, "kinds": {}}, "x" * 100, "x" * 50)
+    assert not tx.fix_kept(before, {"count": 2, "kinds": {"section_missing": 1}}, "x", "x")
+    assert not tx.fix_wanted({"issues": [{"kind": "fence_no_bash", "value": "1"}]})
+
+
+def test_the_prompt_numbers_from_the_project() -> None:
+    sp = tx.system_prompt("detailed", "Hungarian", decision_from=12, open_from=40,
+                          with_project=True)  # fmt: skip
+    assert "from 12. on (12., 13., ...)" in sp and "from N40 on (N40, N41, ...)" in sp
+    assert "<project> is the project's memory" in sp
+    plain = tx.system_prompt("brief", "Hungarian")
+    assert "1., 2., ..." in plain and "N1, N2, ..." in plain and "<project>" not in plain
+    assert "{" not in plain.replace("```bash", "")
+    assert "## 9. Indító üzenet" in plain
+
+
+# --- the service ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def hub() -> EventHub:
+    return EventHub(validate=True)
+
+
+@pytest.fixture
+def fl() -> FakeLlama:
+    fake = FakeLlama()
+    fake.set(task=1, processing=False, tokens=10)
+    fake.reply = lambda body: "Elemzés.\n\n" + GOOD
+    return fake
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+@pytest.fixture
+async def hs(
+    db: async_sessionmaker[AsyncSession], hub: EventHub, fl: FakeLlama, tmp_path: Path
+) -> AsyncIterator[dict[str, Any]]:
+    root = tmp_path / "projects"
+    root.mkdir()
+    (tmp_path / "mirror").mkdir()
+    notes = NotesService(db, hub, mirror_dir=tmp_path / "mirror",
+                         events_path=tmp_path / "notes.jsonl", poll_s=0)  # fmt: skip
+    projects = ProjectService(db, hub, root=root, clock=lambda: NOW)
+    llama = LlamaClient("http://llama", transport=StreamingASGITransport(fl.app))
+    mono = Clock()
+    woke: list[int] = []
+    svc = HandoffService(
+        db, hub, llama, notes=notes, projects=projects, context=65_536,
+        wake=lambda: woke.append(1), clock=lambda: NOW, mono=mono,
+    )  # fmt: skip
+    try:
+        yield {"svc": svc, "projects": projects, "notes": notes, "mono": mono, "woke": woke}
+    finally:
+        await projects.close()
+        await llama.aclose()
+
+
+async def _seed(
+    db: async_sessionmaker[AsyncSession],
+    cid: str = "c_1",
+    *,
+    project_id: uuid.UUID | None = None,
+    paste: int = 0,
+) -> None:
+    async with db() as s:
+        s.add(Conversation(id=cid, title="Pi-thermo", project_id=project_id,
+                           created_at=NOW, updated_at=NOW))  # fmt: skip
+        await s.flush()
+        s.add(Run(run_id=f"run_{cid}", conversation_id=cid, idempotency_key=uuid.uuid4(),
+                  status="completed", input="x", preset="qwen4-35b-a3b-q6-256k",
+                  usage={"input_tokens": 1000, "output_tokens": 50}))  # fmt: skip
+        body = "A pi-thermo logger nem ír az InfluxDB-be. INFLUX_TOKEN_ADMIN=" + FAKE
+        if paste:
+            body += "\n" + "\n".join(f"log sor {i} " + "y" * 60 for i in range(paste))
+        s.add(Message(conversation_id=cid, role="user", content=body, created_at=NOW))
+        s.add(Message(conversation_id=cid, run_id=f"run_{cid}", role="assistant",
+                      content="Beírtam: `interval_s = 30`, commit a91d3b7, 28-3c01d607e3aa. "
+                              "Pusholjam? offset_c = -0.8 thermo-logger.service",
+                      created_at=NOW))  # fmt: skip
+        s.add(ToolStep(run_id=f"run_{cid}", tool="terminal", status="ok", result_raw="ok",
+                       preview_start="cd ~/src/pi-thermo && git push"))  # fmt: skip
+        await s.commit()
+
+
+async def _drain(svc: HandoffService, limit: int = 20) -> int:
+    n = 0
+    while n < limit and await svc.work():
+        n += 1
+    return n
+
+
+async def _row(db: async_sessionmaker[AsyncSession], hid: str) -> Handoff:
+    async with db() as s:
+        h = await s.get(Handoff, uuid.UUID(hid))
+        assert h is not None
+        return h
+
+
+@pg
+async def test_a_request_is_queued_and_refused_twice(
+    db: async_sessionmaker[AsyncSession], hs: dict[str, Any], hub: EventHub
+) -> None:
+    svc: HandoffService = hs["svc"]
+    with pytest.raises(HandoffError) as e:
+        await svc.request("nope", by="pixel")
+    assert e.value.status == 404
+    async with db() as s:
+        s.add(Conversation(id="c_0", created_at=NOW, updated_at=NOW))
+        await s.commit()
+    with pytest.raises(HandoffError) as e:
+        await svc.request("c_0", by="pixel")
+    assert e.value.code == "empty_chat"
+    await _seed(db)
+    out = await svc.request("c_1", depth="brief", by="pixel")
+    assert out["status"] == "queued" and out["depth"] == "brief" and hs["woke"] == [1]
+    with pytest.raises(HandoffError) as e:
+        await svc.request("c_1", by="pixel")
+    assert e.value.code == "handoff_running"
+    kinds = [e.type for e in hub.since(0, hub.epoch) or []]
+    assert "handoffs.updated" in kinds
+
+
+@pg
+async def test_a_short_chat_goes_to_the_notes_folder(
+    db: async_sessionmaker[AsyncSession], hs: dict[str, Any], fl: FakeLlama
+) -> None:
+    svc: HandoffService = hs["svc"]
+    await _seed(db)
+    hid = (await svc.request("c_1", by="pixel"))["id"]
+    assert await _drain(svc) == 2  # prepare, write
+    h = await _row(db, hid)
+    assert h.status == "done" and h.step == h.steps == 1
+    assert h.text == GOOD.strip()  # the analysis before "## 1." went
+    assert h.note_id is not None and h.file_id is None
+    assert h.check is not None and h.check["count"] == 0, h.check
+    assert h.decision_from is None  # no project: its own numbers
+    assert len(fl.chats) == 1
+    body = fl.chats[0]
+    system, user = body["messages"][0]["content"], body["messages"][1]["content"]
+    assert "You write handoff documents" in system and "1., 2., ..." in system
+    assert "<conversation>" in user and "<facts>" in user
+    assert FAKE[:8] not in user and "INFLUX_TOKEN_ADMIN=[titok kihagyva]" in user
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    async with db() as s:
+        note = await s.get(Note, h.note_id)
+        folder = await s.get(NoteFolder, FOLDER_ID)
+        kept = await s.get(SystemState, "handoffs.notes_folder")
+    assert note is not None and folder is not None and folder.name == "Átadók"
+    assert note.folder_id == FOLDER_ID and note.title == "Átadó – Pi-thermo"
+    assert "## Melléklet: Gépi adatok" in note.body and "qwen4-35b-a3b-q6-256k" in note.body
+    assert kept is not None and kept.value == {"id": str(FOLDER_ID)}
+    assert h.times and h.times[0]["step"] == "write" and h.times[0]["prompt_tokens"] == 230
+
+
+@pg
+async def test_a_deleted_folder_gets_another(
+    db: async_sessionmaker[AsyncSession], hs: dict[str, Any]
+) -> None:
+    svc: HandoffService = hs["svc"]
+    assert await hs["notes"].ensure_folder(FOLDER_ID, "Átadók", by="handoff")
+    async with db() as s:
+        folder = await s.get(NoteFolder, FOLDER_ID)
+        assert folder is not None
+        folder.deleted_at = NOW
+        await s.commit()
+    await _seed(db)
+    hid = (await svc.request("c_1", by="pixel"))["id"]
+    await _drain(svc)
+    h = await _row(db, hid)
+    async with db() as s:
+        note = await s.get(Note, h.note_id)
+        kept = await s.get(SystemState, "handoffs.notes_folder")
+    assert note is not None and note.folder_id != FOLDER_ID
+    assert kept is not None and kept.value == {"id": str(note.folder_id)}
+
+
+@pg
+async def test_a_project_chat_is_a_project_file_and_moves_the_numbers(
+    db: async_sessionmaker[AsyncSession], hs: dict[str, Any], fl: FakeLlama
+) -> None:
+    svc: HandoffService = hs["svc"]
+    projects: ProjectService = hs["projects"]
+    await projects.create({"name": "Kert"}, by="pixel", project_id=P1)
+    async with db() as s:
+        p = await s.get(Project, P1)
+        assert p is not None
+        p.next_decision_no, p.next_open_no = 5, 7
+        s.add(ProjectMemory(id=uuid.uuid4(), project_id=P1, no=3, kind="decision",
+                            text="Reggel öntöz.", state="accepted", cloud=False, source="user",
+                            created_by="pixel"))  # fmt: skip
+        await s.commit()
+    await _seed(db, project_id=P1)
+    hid = (await svc.request("c_1", by="pixel"))["id"]
+    await _drain(svc)
+    h = await _row(db, hid)
+    assert h.status == "done" and h.file_id is not None and h.note_id is None
+    assert (h.decision_from, h.decision_to, h.open_from, h.open_to) == (5, 6, 7, 7)
+    system, user = fl.chats[0]["messages"][0]["content"], fl.chats[0]["messages"][1]["content"]
+    assert "from 5. on" in system and "from N7 on" in system
+    assert '<project name="Kert">\n#3 decision: Reggel öntöz.' in user
+    async with db() as s:
+        p = await s.get(Project, P1)
+        f = await s.get(ProjectFile, h.file_id)
+    assert p is not None and (p.next_decision_no, p.next_open_no) == (7, 8)
+    assert f is not None and f.name.startswith("Átadó – Pi-thermo – ") and f.name.endswith(".md")
+    assert "project Kert" in (h.facts or "")
+
+
+@pg
+async def test_a_long_chat_goes_in_parts(
+    db: async_sessionmaker[AsyncSession], hs: dict[str, Any], fl: FakeLlama
+) -> None:
+    svc: HandoffService = hs["svc"]
+    fl.props = {**fl.props, "default_generation_settings": {"n_ctx": 8192}}
+    await _seed(db, paste=600)  # ~43K characters: past 0.55 × 8192 tokens
+
+    def reply(body: dict[str, Any]) -> str:
+        sys = body["messages"][0]["content"]
+        return "- jegyzet: `a91d3b7`" if sys.startswith("Below is part") else GOOD
+
+    fl.reply = reply
+    hid = (await svc.request("c_1", by="pixel"))["id"]
+    steps = await _drain(svc)
+    h = await _row(db, hid)
+    assert h.status == "done", h.error
+    parts = (h.work or {})["parts"]
+    assert parts >= 3 and steps == parts + 1  # prepare, parts - 1 maps, write
+    maps = [c for c in fl.chats if c["messages"][0]["content"].startswith("Below is part")]
+    assert len(maps) == parts - 1
+    last = fl.chats[-1]["messages"][1]["content"]
+    assert "<notes>" in last and "<last_part_verbatim>" in last and '<notes part="1">' in last
+    assert [t["step"] for t in h.times or []] == [*(f"map {i}" for i in range(1, parts)), "write"]
+
+
+@pg
+async def test_thorough_fixes_once_and_keeps_only_a_better_text(
+    db: async_sessionmaker[AsyncSession], hs: dict[str, Any], fl: FakeLlama
+) -> None:
+    svc: HandoffService = hs["svc"]
+    bad = GOOD.replace("`a91d3b7`", "`a91d3b8`")
+    answers = iter([bad, GOOD])
+    fl.reply = lambda body: next(answers)
+    await _seed(db)
+    hid = (await svc.request("c_1", depth="thorough", by="pixel"))["id"]
+    await _drain(svc)
+    h = await _row(db, hid)
+    assert h.status == "done" and h.text == GOOD.strip() and h.step == h.steps == 2
+    assert (h.work or {})["fixed"] == {"kept": True, "before": 1, "after": 0}
+    fix = fl.chats[-1]["messages"]
+    assert fix[0]["content"].startswith("An automatic check found")
+    assert "`a91d3b8` does not occur in the conversation" in fix[1]["content"]
+    assert "the closest in the conversation: `a91d3b7`" in fix[1]["content"]
+
+    worse = bad.replace("## 8. A felhasználó kérései erre a feladatra\n—\n", "")
+    answers2 = iter([bad, worse])
+    fl.reply = lambda body: next(answers2)
+    await _seed(db, "c_2")
+    hid2 = (await svc.request("c_2", depth="thorough", by="pixel"))["id"]
+    await _drain(svc)
+    h2 = await _row(db, hid2)
+    assert h2.text == bad.strip() and (h2.work or {})["fixed"]["kept"] is False
+    assert h2.check is not None and h2.check["kinds"] == {"identifier": 1}
+
+    fl.reply = lambda body: GOOD  # nothing to fix: no fix call
+    calls = len(fl.chats)
+    await _seed(db, "c_3")
+    hid3 = (await svc.request("c_3", depth="thorough", by="pixel"))["id"]
+    await _drain(svc)
+    h3 = await _row(db, hid3)
+    assert h3.status == "done" and h3.step == h3.steps == 2 and len(fl.chats) == calls + 1
+
+
+@pg
+async def test_it_waits_for_the_chat_and_for_llama(
+    db: async_sessionmaker[AsyncSession], hs: dict[str, Any], fl: FakeLlama
+) -> None:
+    svc: HandoffService = hs["svc"]
+    await _seed(db)
+    async with db() as s:
+        s.add(Run(run_id="run_open", conversation_id="c_1", idempotency_key=uuid.uuid4(),
+                  status="running", input="x"))  # fmt: skip
+        await s.commit()
+    hid = (await svc.request("c_1", by="pixel"))["id"]
+    assert await svc.work() is False  # the chat's run first
+    async with db() as s:
+        r = await s.get(Run, "run_open")
+        assert r is not None
+        r.status = "completed"
+        s.add(Message(conversation_id="c_1", run_id="run_open", role="assistant",
+                      content="A VÉGSŐ VÁLASZ", created_at=NOW))  # fmt: skip
+        s.add(Message(conversation_id="c_1", role="user", content="KÉSŐI KÉRDÉS",
+                      created_at=NOW))  # fmt: skip
+        await s.commit()
+    fl.set(task=2, processing=True, tokens=10)
+    assert await svc.work() is False  # somebody else is on llama
+    fl.set(task=2, processing=False, tokens=10)
+    assert await _drain(svc) == 2
+    assert (await _row(db, hid)).status == "done"
+    user = fl.chats[-1]["messages"][1]["content"]
+    assert "A VÉGSŐ VÁLASZ" in user and "KÉSŐI KÉRDÉS" not in user
+
+
+@pg
+async def test_failed_calls_back_off_and_fail_the_third_time(
+    db: async_sessionmaker[AsyncSession], hs: dict[str, Any], fl: FakeLlama
+) -> None:
+    svc: HandoffService = hs["svc"]
+    mono: Clock = hs["mono"]
+    await _seed(db)
+    hid = (await svc.request("c_1", by="pixel"))["id"]
+    assert await svc.work() is True  # prepare: no model call
+    fl.chat_status = 503
+    assert await svc.work() is False
+    assert await svc.work() is False  # backing off: not even tried
+    assert len(fl.chats) == 1
+    for _ in range(2):
+        mono.t += 31
+        assert await svc.work() is False
+    h = await _row(db, hid)
+    assert h.status == "failed" and h.failures == 3 and "503" in (h.error or "")
+    mono.t += 31
+    assert await svc.work() is False  # nothing open
+
+
+@pg
+async def test_cancel(db: async_sessionmaker[AsyncSession], hs: dict[str, Any]) -> None:
+    svc: HandoffService = hs["svc"]
+    await _seed(db)
+    hid = (await svc.request("c_1", by="pixel"))["id"]
+    out = await svc.cancel(uuid.UUID(hid), by="pixel")
+    assert out["status"] == "cancelled"
+    assert await svc.work() is False
+    with pytest.raises(HandoffError) as e:
+        await svc.cancel(uuid.UUID(hid), by="pixel")
+    assert e.value.code == "not_open"
+    again = await svc.request("c_1", by="pixel")  # a new one may be asked for
+    assert again["status"] == "queued"
+    listed = await svc.handoffs(conversation_id="c_1")
+    assert sorted(x["status"] for x in listed["data"]) == ["cancelled", "queued"]
+
+
+# --- the API --------------------------------------------------------------------------------
+
+
+@pg
+def test_api(client: TestClient, token: str, fake: FakeHermes, llama: FakeLlama) -> None:
+    llama.down = True  # the app's worker must not write it while the test reads
+    fake.enqueue("protocol/e1")
+    with client.websocket_connect("/api/v1/ws") as ws:
+        hello(ws, token)
+        frames = chat(ws, "one")
+    cid = next(f for f in frames if f["type"] == "ack")["data"]["conversation_id"]
+    base = f"/api/v1/conversations/{cid}/handoff"
+    r = client.post(base, headers=auth(token), json={"depth": "thorough"})
+    assert r.status_code == 202, r.text
+    out = r.json()
+    assert out["status"] == "queued" and out["depth"] == "thorough"
+    r = client.post(base, headers=auth(token))
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "handoff_running"
+    assert client.post(base, headers=auth(token), json={"depth": "huge"}).status_code == 422
+    r = client.get(f"/api/v1/handoffs?conversation_id={cid}", headers=auth(token))
+    assert r.status_code == 200 and [x["id"] for x in r.json()["data"]] == [out["id"]]
+    r = client.get(f"/api/v1/handoffs/{out['id']}", headers=auth(token))
+    assert r.status_code == 200 and r.json()["handoff"]["id"] == out["id"]
+    assert r.json()["text"] is None
+    r = client.post(f"/api/v1/handoffs/{out['id']}/cancel", headers=auth(token))
+    assert r.status_code == 200 and r.json()["status"] == "cancelled"
+    assert client.get(f"/api/v1/handoffs/{uuid.uuid4()}", headers=auth(token)).status_code == 404
+    assert client.post("/api/v1/conversations/c_9/handoff", headers=auth(token)).status_code == 404
+    assert client.get("/api/v1/handoffs").status_code == 401
+
+
+def test_contract_has_the_handoffs() -> None:
+    doc = json.loads((Path(__file__).resolve().parents[1] / "docs" / "contract.json").read_text())
+    assert doc["api_revision"] >= 37
+    assert "handoffs.updated" in doc["ws"]["server_events"]
+    assert {"handoff", "handoff_detail", "handoffs", "handoff_in"} <= set(doc["shapes"])
