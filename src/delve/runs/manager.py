@@ -52,6 +52,7 @@ from delve.hermes.client import (
 from delve.hermes.models import RunStatus, SessionMessage
 from delve.hermes.sse import HermesEvent, HermesProtocolError
 from delve.llama import LlamaClient
+from delve.projects.service import usable_project
 from delve.runs import late, steps
 from delve.runs.context import ContextMeter, Measurement
 from delve.screen import label as screen_label
@@ -87,6 +88,13 @@ MESSAGE_STATUS_FOR = {"completed": "final", "cancelled": "cancelled", "failed": 
 
 class NotFound(LookupError):
     pass
+
+
+class Keep:
+    """`set_conversation`'s "leave the project as it is"."""
+
+
+KEEP = Keep()
 
 
 class InvalidRequest(ValueError):
@@ -153,11 +161,12 @@ class _Ctx:
 @dataclass(frozen=True, slots=True)
 class ActiveModel:
     """The model llama-server has loaded, as far as it is known (M). `thinking` is the
-    preset's mode: toggle | always | none."""
+    preset's mode: toggle | always | none; `preset`: the selected preset's name (PR1)."""
 
     label: str | None = None
     vision: bool | None = None
     thinking: str | None = None
+    preset: str | None = None
 
 
 class ModelRefused(Exception):
@@ -270,6 +279,7 @@ class RunManager:
         schedule_id: uuid.UUID | None = None,
         attachment_ids: Sequence[uuid.UUID] = (),
         context: dict[str, Any] | None = None,
+        project_id: uuid.UUID | None = None,
     ) -> SubmitResult:
         """Queue a user message as a run.
 
@@ -279,7 +289,8 @@ class RunManager:
         transaction; with attachments the text may be empty. AttachmentError for an
         attachment the rules refuse. `context` (V2b, `screen.parse_context`) is kept on
         the message and goes into the run's input before the text, which may then be
-        empty too.
+        empty too. `project_id` (PR1) puts a new conversation into that project
+        (ProjectError when it is gone or archived); an existing one keeps its own.
         """
         if attachment_ids and self._attachments is None:
             raise InvalidRequest("attachments are not available")
@@ -294,10 +305,13 @@ class RunManager:
                 return prev
             created_conv = conversation_id is None
             if conversation_id is None:
+                if project_id is not None:
+                    await usable_project(s, project_id)
                 conv = Conversation(
                     id=f"c_{uuid.uuid4().hex}",
                     thinking=bool(thinking),
                     origin="schedule" if schedule_id is not None else "app",
+                    project_id=project_id,
                 )
                 s.add(conv)
             else:
@@ -414,8 +428,17 @@ class RunManager:
         return "stopping"
 
     async def set_conversation(
-        self, conversation_id: str, *, thinking: bool | None = None, archived: bool | None = None
+        self,
+        conversation_id: str,
+        *,
+        thinking: bool | None = None,
+        archived: bool | None = None,
+        project_id: uuid.UUID | Keep | None = KEEP,
+        project_reload: bool = False,
     ) -> dict[str, Any]:
+        """`project_id` (PR1): into that project (null: out of any; ProjectError when it is
+        gone or archived). A chat whose project block was pinned gets it pinned anew on its
+        next run - after a move, and on `project_reload` (decision 2758)."""
         async with self._sm() as s:
             conv = await s.get(Conversation, conversation_id)
             if conv is None:
@@ -425,6 +448,13 @@ class RunManager:
                 conv.thinking, changed = thinking, True
             if archived is not None and conv.archived != archived:
                 conv.archived, changed = archived, True
+            if not isinstance(project_id, Keep) and project_id != conv.project_id:
+                if project_id is not None:
+                    await usable_project(s, project_id)
+                conv.project_id, changed = project_id, True
+                conv.project_block, conv.project_seen = None, None
+            elif project_reload and conv.project_block is not None:
+                conv.project_block, conv.project_seen = None, None
             if changed:
                 conv.updated_at = now()
             await s.commit()
@@ -690,6 +720,7 @@ class RunManager:
             if model.thinking == "none":  # the preset says this model does not think
                 run.thinking = False
             run.model = model.label or run.model
+            run.preset = model.preset or run.preset
             run.status, run.started_at = "starting", run.started_at or now()
             persona = await self._persona_of(conv)
             await s.commit()

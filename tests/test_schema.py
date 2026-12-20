@@ -43,6 +43,10 @@ EXPECTED_TABLES = {
     "note_folders",  # J1
     "notes",
     "note_agent_events",
+    "projects",  # PR1
+    "project_memory",
+    "project_files",
+    "project_agent_events",
 }
 
 

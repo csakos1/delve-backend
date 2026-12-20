@@ -55,6 +55,7 @@ fixtures) lives in [`delve-infra`](https://github.com/csakos1/delve-infra).
 | 31 | Waking the machine (W1, API 33): `GET /api/v1/wake` hands the app the waking device's tailnet address and token (`DELVE_WAKE_URL`, `DELVE_WAKE_TOKEN`; delve-infra D-69), for when the machine and the backend are off | done |
 | 32 | The machine on and off (W2, API 34): the action `poweroff` - the helper's `host.poweroff` (delve-infra D-70), the waker's follow-ups stopped first, refused while a reboot is on its way and the other way round (409 `going_down`); the data push `system` `power` to the phones, also when the system powers off from elsewhere; the boot report says when the machine was woken (N1071) | done |
 | 33 | Notes (J1, API 35): folders (notes \| checklist, one default "Notes") and notes the phone, the desktop app and the agent share - the clients' sync (`GET/POST /api/v1/notes/changes`, one sequence for both tables, `notes.updated`), the fields by the last write, the body by its revision with a conflict copy, the Trash purged after 30 days; one note in one call for the assistant (`POST /api/v1/notes`), the folders with their counts; the live notes mirrored for the agent (`/var/lib/delve-notes`), the agent's notes tool's `notes.jsonl` applied (create, append, check, move); `/system` `host.booted_at`; migration 0023 | done |
+| 34 | Projects (PR1a-1, API 36): projects - chats that belong together, with a shared memory, shared files and an instruction (`/api/v1/projects`, `projects.updated`); the memory's entries numbered per project, proposed → accepted \| rejected, accepted → closed, a proposal that closes an entry; files uploaded or linked (the app keeps a link's copy fresh), 20 MB each, 1 GB a project, their text read from text files, PDF (`pdftotext`) and DOCX; a chat in one project or none (`project_id` on the conversation, `chat.send`, `PATCH`, the list filter); deleting a project leaves its chats without one; `runs.preset`; migration 0024 | done |
 
 ## Development
 
@@ -145,11 +146,11 @@ the desktop agent's instead.
 | `PUT` | `/api/v1/devices/me/fcm` | `{token}` (`null` clears) → 204 |
 | `DELETE` | `/api/v1/devices/me` | unpair: revokes the calling token (and its FCM token) → 204 |
 | `GET` | `/api/v1/status` | `{server_version, api_revision, revision, hermes, hermes_version, thinking_route}` |
-| `GET` | `/api/v1/conversations?limit=&cursor=&archived=` | newest first, keyset cursor |
+| `GET` | `/api/v1/conversations?limit=&cursor=&archived=&project_id=` | newest first, keyset cursor; `project_id`: only that project's chats (API 36) |
 | `GET` | `/api/v1/conversations/{id}` | one conversation |
 | `GET` | `/api/v1/conversations/{id}/messages?before=&limit=` | oldest first |
-| `GET` | `/api/v1/conversations/{id}/usage?limit=` | totals, context, runs with `usage`/`perf`/`model`; `last_model`: the model that answered last |
-| `PATCH` | `/api/v1/conversations/{id}` | `{thinking?, archived?}` |
+| `GET` | `/api/v1/conversations/{id}/usage?limit=` | totals, context, runs with `usage`/`perf`/`model`; `last_model`: the model that answered last; each run's `preset` (API 36: the preset selected when it started - a chat's model is its last run's) and `project_delta` (the project's changes sent before its input, or `null`) |
+| `PATCH` | `/api/v1/conversations/{id}` | `{thinking?, archived?, project_id?, project_reload?}`: `project_id` (API 36) puts the chat into a project (`null`: out of any; 404 `project_not_found`, 409 `project_archived`); a chat whose project block was pinned gets it pinned anew on its next run, after a move and on `project_reload: true` - see "Projects" |
 | `GET` | `/api/v1/approvals?status=pending,expired_in_hermes` | approval inbox |
 | `POST` | `/api/v1/approvals/{request_id}` | `{choice: once\|session\|deny}` |
 | `GET` | `/api/v1/cards?type=&since=&limit=` | cards newest first (`ts`); `since` with a timezone |
@@ -204,6 +205,23 @@ the desktop agent's instead.
 | `POST` | `/api/v1/notes/changes` | API 35: `{folders: [note_folder_in], notes: [note_in]}` (at most 200 each) → `notes_upload` `{folders, notes, conflicts, seq}`: the server's rows for them and the conflict copies' ids; 413 `note_too_large` (100 KB), 400 `invalid_kind`, `invalid_name`, `too_many` |
 | `POST` | `/api/v1/notes` | API 35: `{id, body, title?, folder_id?, created_at?}` → 201 `note` (made), 200 (a note of that id is there: the same request again); no or an unknown folder: the default one |
 | `GET` | `/api/v1/notes/folders` | API 35: `notes_folders` `{data: [note_folder_stat], seq, updated_at}`: the live folders, the default one first, each with `notes` and `open` |
+| `GET` | `/api/v1/projects?archived=` | API 36: `projects` `{data: [project], updated_at}`: in their order, with their counts; `archived=true`: the archived ones; see "Projects" |
+| `POST` | `/api/v1/projects` | `project_in` (`name` required; `id` the client's, so a retry is harmless) → 201 `project` (200: one of that id is there) |
+| `GET` | `/api/v1/projects/{id}` | `project_detail` `{project, memory, files, chats}`: the memory in every state by number, the files, the 200 newest chats; 404 `project_not_found` |
+| `PATCH` | `/api/v1/projects/{id}` | any of `project_in` and `archived` → `project`; `null` clears `icon`, `color`, `default_preset`, `default_general_model`, `notes_folder_id`, `machine_path`; 400 `invalid_path`, `invalid_notes_folder` |
+| `DELETE` | `/api/v1/projects/{id}` | `{deleted, chats}`: the memory and the files go, the chats stay without a project (`chats`: how many) |
+| `GET` | `/api/v1/projects/{id}/memory?state=` | `{data: [project_memory]}` by number; `state`: e.g. `proposed` or `accepted,closed` |
+| `POST` | `/api/v1/projects/{id}/memory` | `{kind, text, cloud?, state?, conversation_id?, closes_id?}` → 201 `project_memory`; `state: proposed` is a proposal (a handoff's), `closes_id` proposes closing that entry; 409 `memory_not_open` |
+| `PATCH` | `/api/v1/projects/{id}/memory/{mid}` | `{text?, kind?, cloud?, state?, closed_note?}` → `project_memory`; 409 `invalid_transition` |
+| `DELETE` | `/api/v1/projects/{id}/memory/{mid}` | 204 |
+| `GET` | `/api/v1/projects/{id}/files` | `{data: [project_file]}` |
+| `POST` | `/api/v1/projects/{id}/files?filename=&cloud=&always=` | the raw bytes, the type in `Content-Type` → 201 `project_file`; 413 `too_large` (20 MB), `project_full` (1 GB), 422 `empty`, 503 `projects_no_store`, `projects_not_writable` |
+| `POST` | `/api/v1/projects/{id}/files/link` | `{path, name?, cloud?, always?}` (`path`: absolute or `~/…`) → 201 `project_file` (`available: false` until the app puts a copy) |
+| `PUT` | `/api/v1/projects/{id}/files/{fid}/content` | the raw bytes: a new copy (an upload's new version, a link's fresh copy, `snapshot_at`) → `project_file` |
+| `GET` | `/api/v1/projects/{id}/files/{fid}` | the copy's bytes; 404 `file_no_copy` (a link not fetched yet) |
+| `GET` | `/api/v1/projects/{id}/files/{fid}/text?offset=&limit=` | `{text, offset, chars, more}`: the extracted text; 409 `no_text` unless `text_state` is `ok` |
+| `PATCH` | `/api/v1/projects/{id}/files/{fid}` | `{name?, cloud?, always?, summary?, link_path?}` → `project_file`; 409 `too_large_for_always` (over 8000 characters), `no_text` |
+| `DELETE` | `/api/v1/projects/{id}/files/{fid}` | 204 |
 | `GET` | `/api/v1/news` | `news_digest`: the Dashboard's News block; see "News" |
 | `GET` | `/api/v1/news/items?topic=&saved=&weekly=&min_score=&before=&limit=` | `{data: [news_item], next_before}`: the lead stories, newest first; `saved=true`: the saved ones; `weekly=true`: the best unopened ones of the last 7 days (one page, best first); `min_score` (0-9): only the stories scored that much (unscored ones are left out; the app asks for 5) |
 | `GET` | `/api/v1/news/sections` | `{data: [news_section]}` (API 17): the News page's All view - each enabled topic in its order (`topic`, `name`), of its stories scored 5 or more `count` (last 24 hours), `week` (last 7 days), `new` (unread, last 24 hours; API 18), `must` (scored 9, last 24 hours; API 32) and `top` (the best 3 of the last 24 hours, read ones too) |
@@ -236,7 +254,7 @@ from the last thinking run (whether Hermes used the thinking provider), or `null
 
 | Client frame | Reply |
 |---|---|
-| `chat.send {text, client_msg_id, conversation_id?, thinking?, attachment_ids?, context?}` | `ack {conversation_id, message_id, run_id, replayed}`; with attachments or a `context` `text` may be empty |
+| `chat.send {text, client_msg_id, conversation_id?, thinking?, attachment_ids?, context?, project_id?}` | `ack {conversation_id, message_id, run_id, replayed}`; with attachments or a `context` `text` may be empty; `project_id` (API 36) puts a new chat into that project (an existing one keeps its own) |
 | `conversation.set {conversation_id, thinking?, archived?}` | `ack {conversation}` |
 | `run.stop {run_id}` (queue id or Hermes id) | `ack {status}` |
 | `approval.respond {request_id, choice}` | `ack {approval}` |
@@ -252,6 +270,7 @@ Server events: `conversation.created`, `conversation.updated`, `message.created`
 `inbox.updated` (`{open, updated_at}`), `jobs.updated` (`{running, updated_at}`, API 25),
 `machine.updated` (`{state, updated_at}`, API 26),
 `timeline.updated` (`{latest_id, updated_at}`, API 27),
+`notes.updated` (`{seq, by, updated_at}`, API 35), `projects.updated` (`{project_id, what, by, updated_at}`, API 36),
 `error`, plus `keepalive` every 20 s, and
 `push` (API 21, see "Push notifications") on the socket of a device without an FCM token. Close codes: 4400 protocol error, 4401 unauthorized,
 4408 hello timeout or slow consumer.
@@ -1073,6 +1092,49 @@ Never a delete, never a rewrite of what is there, never a folder. Each line is a
 once (`note_agent_events` keeps its id, 90 days); what cannot be done (no such note, no
 such item, a note in the Trash, too large) is logged and skipped. The agent's changes
 carry `by: agent`.
+
+### Projects
+
+Chats that belong together, with a shared memory, shared files and an instruction (PR1,
+API 36) - "Projects" in the Chats. A chat is in one project or none (`project_id` on the
+conversation; `chat.send` with `project_id` starts one in a project, `PATCH
+/conversations/{id}` moves it).
+
+`project`: `id`, `name`, `description`, `icon`, `color`, `instructions` (a project-wide
+system prompt, at most 8000 characters), `instructions_cloud` (the General chats' cloud
+models may get it), `default_kind` (`agent`, `general`, `code`), `default_preset`,
+`default_general_model`, `local_only` (nothing of it goes to a cloud model, no General chat
+in it), `auto_accept_handoffs`, `notes_folder_id` (its Notes folder), `machine_path` (its
+folder on the machine: absolute or `~/…`), `position`, `archived`, `archived_at`,
+`created_at`, `updated_at`, and the counts `chats`, `memory` (accepted entries),
+`proposals`, `files`, `bytes`, `last_active_at`.
+
+**Memory.** `project_memory`: `id`, `no` (its number in the project: #1, #2, …), `kind`
+(`fact`, `decision`, `open`, `preference`, `todo`), `text` (at most 600 characters),
+`state`, `closed_note`, `closes_id` / `closes_no`, `cloud`, `source` (`user`, `agent`,
+`handoff`, `digest`), `conversation_id`, `by`, `created_at`, `updated_at`, `decided_at`,
+`closed_at`. The user's own entries are accepted at once; the agent's, a handoff's and the
+digest's are **proposals** the user accepts or rejects (a handoff's are accepted at once
+when the project's `auto_accept_handoffs` is on). An accepted entry is closed - a decision
+superseded, an open item done - with a note, and can be reopened. A proposal with
+`closes_id` proposes closing that entry: accepted, it closes it, its text the note.
+
+**Files.** `project_file`: `id`, `name`, `source` (`upload`, or `link`: a path on the
+machine, `link_path`), `available` (a copy is there), `mime`, `size_bytes`, `sha256`,
+`text_state` (`none`, `pending`, `ok`, `failed`, `unsupported`), `text_chars`, `summary`,
+`cloud`, `always` (its text goes into every chat; text files of at most 8000 characters),
+`snapshot_at` (a link's copy), `by`, `created_at`, `updated_at`. A file is at most 20 MB,
+a project's files 1 GB. They live in the project's directory under `DELVE_PROJECTS_DIR`
+(`/var/lib/delve-projects`, 2750 `delve:agent` from delve-infra D-74) -
+`<project>/files/<file>/<name>`, the text in `<project>/text/<file>.txt` - where the agent
+reads them; without the directory there are no files (503 `projects_no_store`). The
+backend and the agent cannot read the user's home (delve-infra D-07), so a link's copies
+come from the app, which can (`PUT …/content`). The text is read in the background: text
+files by their type or extension, PDF through `pdftotext` (the `poppler` package; without
+it a PDF has no text) and DOCX; other types have none.
+
+**Deleting** a project deletes its memory and its files; its chats stay, without a
+project. Archiving hides it and can be undone.
 
 ### News
 

@@ -108,8 +108,19 @@ class Conversation(Base):
     persona: Mapped[str | None] = mapped_column(Text)
     # the latest non-empty user/assistant text, for the chat list (N40, migration 0006)
     preview: Mapped[str | None] = mapped_column(Text)
+    # PR1: the project the chat belongs to (one or none; a deleted project leaves it
+    # without), the project's block pinned at its first run (NULL: not pinned yet; '':
+    # pinned empty) and what that block and the later updates told it (`delve.projects`)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("projects.id", ondelete="SET NULL")
+    )
+    project_block: Mapped[str | None] = mapped_column(Text)
+    project_seen: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
 
-    __table_args__ = (CheckConstraint("origin IN ('app','schedule')", name="origin"),)
+    __table_args__ = (
+        CheckConstraint("origin IN ('app','schedule')", name="origin"),
+        Index(None, "project_id"),
+    )
 
 
 class Message(Base):
@@ -195,6 +206,10 @@ class Run(Base):
     schedule_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     # M: the model loaded when the run started, as shown ("Qwen3.8-27B · IQ4_XS")
     model: Mapped[str | None] = mapped_column(Text)
+    # PR1: the preset selected when the run started (the chat's model: its last run's)
+    preset: Mapped[str | None] = mapped_column(Text)
+    # PR1: the project's changes since the chat's block was pinned, sent before the input
+    project_delta: Mapped[str | None] = mapped_column(Text)
 
     __table_args__ = (
         CheckConstraint("origin IN ('app','late_approval','schedule','system')", name="origin"),
@@ -819,6 +834,146 @@ class NoteAgentEvent(Base):
     id: Mapped[str] = mapped_column(Text, primary_key=True)
     op: Mapped[str] = mapped_column(Text, nullable=False)
     note_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    result: Mapped[str] = mapped_column(Text, nullable=False)
+    at: Mapped[datetime] = _now()
+
+    __table_args__ = (Index(None, "at"),)
+
+
+class Project(Base):
+    """A project (PR1, `delve.projects`): chats that belong together, with a shared
+    memory, shared files and an instruction. `memory_no` is the last number given to a
+    memory entry of the project (#1, #2, ...); `archived_at`: hidden, restorable. Deleting
+    one deletes its memory and files and leaves its chats without a project."""
+
+    __tablename__ = "projects"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    icon: Mapped[str | None] = mapped_column(Text)
+    color: Mapped[str | None] = mapped_column(Text)
+    instructions: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    # the instruction may also go to the cloud models of the General chats
+    instructions_cloud: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    default_kind: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'agent'"))
+    default_preset: Mapped[str | None] = mapped_column(Text)
+    default_general_model: Mapped[str | None] = mapped_column(Text)
+    # nothing of it goes to a cloud model; no General chat in it (PX11)
+    local_only: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    auto_accept_handoffs: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    # PX3: the Notes folder of the project; PX4: its folder on the machine (the user's)
+    notes_folder_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("note_folders.id", ondelete="SET NULL")
+    )
+    machine_path: Mapped[str | None] = mapped_column(Text)
+    position: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    memory_no: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    archived_at: Mapped[datetime | None] = mapped_column(TZ)
+    created_at: Mapped[datetime] = _now()
+    updated_at: Mapped[datetime] = _now()
+
+    __table_args__ = (
+        CheckConstraint("default_kind IN ('agent','general','code')", name="default_kind"),
+    )
+
+
+class ProjectMemory(Base):
+    """One entry of a project's memory (PR1): a fact, a decision, an open item, a
+    preference or a to-do, at most 600 characters. `state`: proposed (by the agent, a
+    handoff or the digest; waits for the user) -> accepted | rejected; an accepted entry
+    can be closed (a decision superseded, an open item done) with a note. A proposal with
+    `closes_id` proposes closing that entry: accepted, it closes it with its text as the
+    note. `cloud`: may go to the General chats' cloud models."""
+
+    __tablename__ = "project_memory"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    no: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    state: Mapped[str] = mapped_column(Text, nullable=False, server_default=sql_text("'accepted'"))
+    closed_note: Mapped[str | None] = mapped_column(Text)
+    closes_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("project_memory.id", ondelete="SET NULL")
+    )
+    cloud: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=sql_text("false"))
+    source: Mapped[str] = mapped_column(Text, nullable=False, server_default=sql_text("'user'"))
+    conversation_id: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("conversations.id", ondelete="SET NULL")
+    )
+    # the device's name, or "agent"
+    created_by: Mapped[str] = mapped_column(Text, nullable=False, server_default=sql_text("''"))
+    created_at: Mapped[datetime] = _now()
+    updated_at: Mapped[datetime] = _now()
+    decided_at: Mapped[datetime | None] = mapped_column(TZ)
+    closed_at: Mapped[datetime | None] = mapped_column(TZ)
+
+    __table_args__ = (
+        CheckConstraint("kind IN ('fact','decision','open','preference','todo')", name="kind"),
+        CheckConstraint("state IN ('proposed','accepted','rejected','closed')", name="state"),
+        CheckConstraint("source IN ('user','agent','handoff','digest')", name="source"),
+        UniqueConstraint("project_id", "no"),
+        Index(None, "project_id", "state"),
+    )
+
+
+class ProjectFile(Base):
+    """A file of a project (PR1): an upload, or a link to a path on the machine whose copy
+    the app keeps fresh (it reads the user's files, the backend and the agent cannot -
+    D-07). The copy lives in the project's directory (`files/<id>/<disk_name>`, the
+    agent reads it), its text beside it (`text.txt`, `text_state`). `always`: its text is
+    part of every chat's block (small text files only); `cloud`: may go to the General
+    chats' cloud models."""
+
+    __tablename__ = "project_files"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'upload'"))
+    link_path: Mapped[str | None] = mapped_column(Text)
+    disk_name: Mapped[str | None] = mapped_column(Text)  # null: a link without a copy yet
+    mime: Mapped[str] = mapped_column(Text, nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
+    sha256: Mapped[str | None] = mapped_column(Text)
+    text_state: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'none'"))
+    text_chars: Mapped[int | None] = mapped_column(Integer)
+    summary: Mapped[str | None] = mapped_column(Text)
+    cloud: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    always: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    snapshot_at: Mapped[datetime | None] = mapped_column(TZ)
+    created_by: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    created_at: Mapped[datetime] = _now()
+    updated_at: Mapped[datetime] = _now()
+
+    __table_args__ = (
+        CheckConstraint("source IN ('upload','link')", name="source"),
+        CheckConstraint(
+            "text_state IN ('none','pending','ok','failed','unsupported')", name="text_state"
+        ),
+        Index(None, "project_id"),
+    )
+
+
+class ProjectAgentEvent(Base):
+    """A line of the agent's `projects.jsonl` already applied (PR1): its id, so a file
+    read again from the start changes nothing twice. `result`: ok, or why it was skipped."""
+
+    __tablename__ = "project_agent_events"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    op: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     result: Mapped[str] = mapped_column(Text, nullable=False)
     at: Mapped[datetime] = _now()
 

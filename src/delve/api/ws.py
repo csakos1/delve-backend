@@ -28,6 +28,7 @@ from delve.attachments import MAX_PER_MESSAGE, AttachmentError
 from delve.auth import DeviceIdentity, authenticate_app
 from delve.db.models import Conversation, Message
 from delve.events import EventHub, Subscription
+from delve.projects.core import ProjectError
 from delve.push import Presence
 from delve.runs.approvals import ApprovalError, ApprovalService
 from delve.runs.manager import InvalidRequest, ModelRefused, NotFound, RunManager
@@ -228,7 +229,7 @@ async def _handle(
         await _send(ws, _error(fid, "invalid_request", str(exc)))
     except NotFound as exc:
         await _send(ws, _error(fid, "not_found", str(exc)))
-    except (AttachmentError, ModelRefused) as exc:
+    except (AttachmentError, ModelRefused, ProjectError) as exc:
         await _send(ws, _error(fid, exc.code, exc.message))
 
 
@@ -248,6 +249,15 @@ async def _chat_send(data: dict[str, Any], mgr: RunManager) -> dict[str, Any]:
     conv_id = data.get("conversation_id")
     if conv_id is not None and not isinstance(conv_id, str):
         raise ProtocolError("invalid_request", "conversation_id must be a string")
+    project_id: uuid.UUID | None = None
+    raw_project = data.get("project_id")
+    if raw_project is not None:
+        try:
+            project_id = uuid.UUID(raw_project) if isinstance(raw_project, str) else None
+        except ValueError:
+            project_id = None
+        if project_id is None:
+            raise ProtocolError("invalid_request", "project_id must be a UUID")
     result = await mgr.submit(
         text=text,
         client_msg_id=client_msg_id,
@@ -255,6 +265,7 @@ async def _chat_send(data: dict[str, Any], mgr: RunManager) -> dict[str, Any]:
         thinking=_opt_bool(data, "thinking"),
         attachment_ids=attachment_ids,
         context=context,
+        project_id=project_id,
     )
     return {
         "conversation_id": result.conversation["id"],

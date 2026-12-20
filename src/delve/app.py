@@ -28,6 +28,7 @@ from delve.api import mirror as mirror_api
 from delve.api import news as news_api
 from delve.api import notes as notes_api
 from delve.api import persona as persona_api
+from delve.api import projects as projects_api
 from delve.api import schedules as schedules_api
 from delve.api import stats as stats_api
 from delve.api import stt as stt_api
@@ -51,6 +52,7 @@ from delve.mirror import MirrorService
 from delve.news import NewsService
 from delve.notes import NotesService
 from delve.persona import PersonaStore
+from delve.projects import ProjectService
 from delve.push import Presence, build_push
 from delve.runs.approvals import ApprovalService
 from delve.runs.manager import RunManager, Timing
@@ -215,6 +217,8 @@ def create_app(
             keep_days=settings.notes_keep_days,
         )
         app.state.notes = notes
+        projects = ProjectService(sessionmaker, hub, root=settings.projects_dir)
+        app.state.projects = projects
         jobs = JobsService(sessionmaker, hub, push=push.terminal)
         app.state.jobs = jobs
         timeline = TimelineService(
@@ -315,6 +319,7 @@ def create_app(
             await timeline.close()
             await machine.close()
             await jobs.close()
+            await projects.close()
             await notes.close()
             await news.close()
             await watches.close()
@@ -364,6 +369,7 @@ def create_app(
     app.include_router(mirror_api.router)
     app.include_router(persona_api.router)
     app.include_router(notes_api.router)
+    app.include_router(projects_api.router)
     app.include_router(news_api.router)
     app.include_router(inbox_api.router)
     app.include_router(jobs_api.router)

@@ -39,6 +39,7 @@ def conversation_out(c: Conversation) -> dict[str, Any]:
         "thinking": c.thinking,
         "origin": c.origin,
         "last_run_id": c.last_run_id,
+        "project_id": str(c.project_id) if c.project_id else None,
         "context": {
             "tokens": c.context_tokens,
             "max": c.context_max,
@@ -87,6 +88,8 @@ def run_out(r: Run) -> dict[str, Any]:
         "perf": r.perf,
         "error": r.error,
         "model": r.model,
+        "preset": r.preset,
+        "project_delta": r.project_delta,
     }
 
 

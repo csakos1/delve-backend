@@ -519,13 +519,14 @@ class SystemService:
         row = _preset(listing, listing.get("active") if listing else None)
         thinking = model_out(row, None)["thinking"] if row else None
         selected_vision = (row.get("vision") is True) if row else None
+        preset = row["name"] if row else None
         try:
             props = await self._llama.props()
         except LlamaUnavailable:
-            return ActiveModel(None, selected_vision, thinking)
+            return ActiveModel(None, selected_vision, thinking, preset)
         name, quant = loaded_label(props, listing)
         vision = props.vision if props.vision is not None else selected_vision
-        return ActiveModel(model_text(name, quant), vision, thinking)
+        return ActiveModel(model_text(name, quant), vision, thinking, preset)
 
     async def _set_switch(self, value: dict[str, Any] | None) -> None:
         self.switch = value

@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import uuid
 from datetime import datetime
 from typing import Annotated, Any
 
@@ -19,8 +20,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from delve.api.history import messages_with_steps
 from delve.auth import ROLE_APP, DeviceIdentity, authenticate
 from delve.db.models import TERMINAL_RUN_STATUSES, Card, Conversation, Message, Run
+from delve.projects.core import ProjectError
 from delve.runs.approvals import DEFAULT_LIST_STATUSES, ApprovalError, ApprovalService
-from delve.runs.manager import NotFound, RunManager
+from delve.runs.manager import KEEP, Keep, NotFound, RunManager
 from delve.serialize import card_out, conversation_out, run_out
 
 
@@ -80,8 +82,12 @@ async def list_conversations(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     cursor: str | None = None,
     archived: bool = False,
+    project_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
+    """`project_id` (PR1): only that project's chats."""
     q = select(Conversation).where(Conversation.archived == archived)
+    if project_id is not None:
+        q = q.where(Conversation.project_id == project_id)
     if cursor:
         ts, cid = _decode_cursor(cursor)
         q = q.where(
@@ -169,18 +175,31 @@ class ConversationPatch(BaseModel):
 
     thinking: bool | None = None
     archived: bool | None = None
+    # PR1: into this project; null: out of any (left out: unchanged)
+    project_id: uuid.UUID | None = None
+    # PR1: pin the project's block anew on the next run ("Reload project context")
+    project_reload: bool | None = None
 
 
 @router.patch("/conversations/{conversation_id}")
 async def patch_conversation(
     request: Request, _device: Device, conversation_id: str, body: ConversationPatch
 ) -> Any:
+    project: uuid.UUID | Keep | None = (
+        body.project_id if "project_id" in body.model_fields_set else KEEP
+    )
     try:
         return await _manager(request).set_conversation(
-            conversation_id, thinking=body.thinking, archived=body.archived
+            conversation_id,
+            thinking=body.thinking,
+            archived=body.archived,
+            project_id=project,
+            project_reload=bool(body.project_reload),
         )
     except NotFound as exc:
         raise _not_found("conversation") from exc
+    except ProjectError as exc:
+        raise HTTPException(exc.status, {"code": exc.code, "message": exc.message}) from exc
 
 
 @router.get("/runs/open")

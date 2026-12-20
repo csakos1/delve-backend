@@ -43,6 +43,8 @@ BASE_ENV = {
     "DELVE_NOTES_DIR": "/nonexistent/delve-notes",
     "DELVE_NOTES_EVENTS_PATH": "/nonexistent/delve-notes.jsonl",
     "DELVE_NOTES_POLL_S": "0",
+    # nor its projects directory (test_projects uses tmp_path)
+    "DELVE_PROJECTS_DIR": "/nonexistent/delve-projects",
     # no cron-list polling of the (missing) helper in the app tests; test_watches drives it
     "DELVE_WATCH_RECONCILE_S": "0",
     # never the machine's real news directories, no polling (test_news drives the service)
@@ -87,6 +89,7 @@ def pg_url() -> str:
 # --- database fixtures for the run manager / API tests --------------------------------
 
 TABLES = (
+    "project_agent_events, project_files, project_memory, projects, "
     "notes, note_folders, note_agent_events, "
     "alerts, timeline_events, inbox_done, news_items, news_sources, news_topics, news_batches, "
     "watch_items, watches, gpu_samples, push_log, devices, system_state, schedules, "

@@ -748,7 +748,7 @@ async def test_snapshot_lists_the_models(sysenv: Sys) -> None:
     assert llama["preset"] == MAIN and len(llama["models"]) == 5
     assert (llama["vision"], llama["thinking"]) == (True, "toggle")
     am = await sysenv.svc.active_model()
-    assert am == ActiveModel("Qwen3.8-27B · IQ4_XS", True, "toggle")
+    assert am == ActiveModel("Qwen3.8-27B · IQ4_XS", True, "toggle", MAIN)
 
     # an older helper without the verb: no list, and no error on the screen
     sysenv.helper.models_verb = False
@@ -943,7 +943,7 @@ async def test_select_while_stopped_only_moves_the_pointer(sysenv: Sys) -> None:
     assert (llama["status"], llama["preset"], llama["switch"]) == ("stopped", "test-text", None)
     assert (llama["vision"], llama["thinking"], llama["model"]) == (False, "none", None)
     am = await svc.active_model()  # nothing loaded: the selected preset answers
-    assert am == ActiveModel(None, False, "none")
+    assert am == ActiveModel(None, False, "none", "test-text")
     # selecting it again is fine while stopped
     await svc.switch_llama("test-text", force=False, by="pixel")
 
@@ -956,7 +956,9 @@ async def test_select_while_stopped_only_moves_the_pointer(sysenv: Sys) -> None:
     assert (llama["status"], llama["model"], llama["vision"]) == (
         "running", "Qwen3.8-27B text", False,
     )  # fmt: skip
-    assert await svc.active_model() == ActiveModel("Qwen3.8-27B text · IQ4_XS", False, "none")
+    assert await svc.active_model() == ActiveModel(
+        "Qwen3.8-27B text · IQ4_XS", False, "none", "test-text"
+    )
 
 
 @pg

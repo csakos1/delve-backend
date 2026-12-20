@@ -1,5 +1,5 @@
 {
-  "api_revision": 35,
+  "api_revision": 36,
   "rest": [
     {
       "method": "GET",
@@ -77,7 +77,8 @@
       "query": [
         "archived",
         "cursor",
-        "limit"
+        "limit",
+        "project_id"
       ]
     },
     {
@@ -351,6 +352,102 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/projects",
+      "query": [
+        "archived"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/projects",
+      "query": []
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/projects/{project_id}",
+      "query": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/projects/{project_id}",
+      "query": []
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/projects/{project_id}",
+      "query": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/projects/{project_id}/files",
+      "query": []
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/projects/{project_id}/files",
+      "query": [
+        "always",
+        "cloud",
+        "filename"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/projects/{project_id}/files/link",
+      "query": []
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/projects/{project_id}/files/{file_id}",
+      "query": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/projects/{project_id}/files/{file_id}",
+      "query": []
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/projects/{project_id}/files/{file_id}",
+      "query": []
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/projects/{project_id}/files/{file_id}/content",
+      "query": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/projects/{project_id}/files/{file_id}/text",
+      "query": [
+        "limit",
+        "offset"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/projects/{project_id}/memory",
+      "query": [
+        "state"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/projects/{project_id}/memory",
+      "query": []
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/projects/{project_id}/memory/{memory_id}",
+      "query": []
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/v1/projects/{project_id}/memory/{memory_id}",
+      "query": []
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/runs/open",
       "query": []
     },
@@ -490,6 +587,7 @@
       "last_run_id": true,
       "origin": true,
       "preview": true,
+      "project_id": true,
       "thinking": true,
       "title": true,
       "totals": {
@@ -549,6 +647,8 @@
       "model": true,
       "origin": true,
       "perf": true,
+      "preset": true,
+      "project_delta": true,
       "queued_at": true,
       "run_id": true,
       "started_at": true,
@@ -564,6 +664,8 @@
       "origin": true,
       "perf": true,
       "position": true,
+      "preset": true,
+      "project_delta": true,
       "queued_at": true,
       "run_id": true,
       "started_at": true,
@@ -718,6 +820,8 @@
       "model": true,
       "origin": true,
       "perf": true,
+      "preset": true,
+      "project_delta": true,
       "queued_at": true,
       "run_id": true,
       "started_at": true,
@@ -1459,6 +1563,138 @@
       "id": true,
       "title": true
     },
+    "projects": {
+      "data": "project[]",
+      "updated_at": true
+    },
+    "project": {
+      "archived": true,
+      "archived_at": true,
+      "auto_accept_handoffs": true,
+      "bytes": true,
+      "chats": true,
+      "color": true,
+      "created_at": true,
+      "default_general_model": true,
+      "default_kind": true,
+      "default_preset": true,
+      "description": true,
+      "files": true,
+      "icon": true,
+      "id": true,
+      "instructions": true,
+      "instructions_cloud": true,
+      "last_active_at": true,
+      "local_only": true,
+      "machine_path": true,
+      "memory": true,
+      "name": true,
+      "notes_folder_id": true,
+      "position": true,
+      "proposals": true,
+      "updated_at": true
+    },
+    "project_detail": {
+      "project": "project",
+      "memory": "project_memory[]",
+      "files": "project_file[]",
+      "chats": "conversation[]"
+    },
+    "project_deleted": {
+      "deleted": true,
+      "chats": true
+    },
+    "project_memory": {
+      "by": true,
+      "closed_at": true,
+      "closed_note": true,
+      "closes_id": true,
+      "closes_no": true,
+      "cloud": true,
+      "conversation_id": true,
+      "created_at": true,
+      "decided_at": true,
+      "id": true,
+      "kind": true,
+      "no": true,
+      "project_id": true,
+      "source": true,
+      "state": true,
+      "text": true,
+      "updated_at": true
+    },
+    "project_file": {
+      "always": true,
+      "available": true,
+      "by": true,
+      "cloud": true,
+      "created_at": true,
+      "id": true,
+      "link_path": true,
+      "mime": true,
+      "name": true,
+      "project_id": true,
+      "sha256": true,
+      "size_bytes": true,
+      "snapshot_at": true,
+      "source": true,
+      "summary": true,
+      "text_chars": true,
+      "text_state": true,
+      "updated_at": true
+    },
+    "project_file_text": {
+      "chars": true,
+      "more": true,
+      "offset": true,
+      "text": true
+    },
+    "project_in": {
+      "archived": true,
+      "auto_accept_handoffs": true,
+      "color": true,
+      "default_general_model": true,
+      "default_kind": true,
+      "default_preset": true,
+      "description": true,
+      "icon": true,
+      "id": true,
+      "instructions": true,
+      "instructions_cloud": true,
+      "local_only": true,
+      "machine_path": true,
+      "name": true,
+      "notes_folder_id": true,
+      "position": true
+    },
+    "project_memory_in": {
+      "closes_id": true,
+      "cloud": true,
+      "conversation_id": true,
+      "kind": true,
+      "state": true,
+      "text": true
+    },
+    "project_memory_patch": {
+      "closed_note": true,
+      "cloud": true,
+      "kind": true,
+      "state": true,
+      "text": true
+    },
+    "project_link_in": {
+      "always": true,
+      "cloud": true,
+      "name": true,
+      "path": true
+    },
+    "project_file_patch": {
+      "always": true,
+      "cloud": true,
+      "link_path": true,
+      "name": true,
+      "summary": true
+    },
     "stats_gpu": {
       "index": true,
       "name": true,
@@ -1484,6 +1720,7 @@
           "attachment_ids",
           "context",
           "conversation_id",
+          "project_id",
           "thinking"
         ]
       },
@@ -1599,6 +1836,7 @@
         "last_run_id",
         "origin",
         "preview",
+        "project_id",
         "thinking",
         "title",
         "totals",
@@ -1612,6 +1850,7 @@
         "last_run_id",
         "origin",
         "preview",
+        "project_id",
         "thinking",
         "title",
         "totals",
@@ -1667,6 +1906,12 @@
         "by",
         "seq",
         "updated_at"
+      ],
+      "projects.updated": [
+        "by",
+        "project_id",
+        "updated_at",
+        "what"
       ],
       "reasoning.final": [
         "conversation_id",

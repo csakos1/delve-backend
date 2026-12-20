@@ -14,7 +14,7 @@ STRICT = False
 
 _CONVERSATION = frozenset(
     {"id", "title", "preview", "created_at", "updated_at", "archived", "thinking", "origin",
-     "last_run_id", "context", "totals"}
+     "last_run_id", "project_id", "context", "totals"}
 )  # fmt: skip
 _APPROVAL = frozenset(
     {"request_id", "run_id", "conversation_id", "command", "description", "pattern_keys",
@@ -106,6 +106,10 @@ SERVER_EVENTS: Mapping[str, frozenset[str]] = {
     # /api/v1/notes/changes?since=<its cursor>; seq: the newest change; by: the device's
     # name, "agent" or "cleanup")
     "notes.updated": frozenset({"seq", "by", "updated_at"}),
+    # PR1 (API 36): a project, its memory or its files changed, or it was deleted (the app
+    # re-reads GET /api/v1/projects/{id}; what: project | memory | files | deleted; by: the
+    # device's name, "agent" or "extract"; project_id null: more than one)
+    "projects.updated": frozenset({"project_id", "what", "by", "updated_at"}),
     "error": frozenset({"code", "message", "ref_id"}),
 }
 
@@ -118,7 +122,7 @@ CLIENT_FRAMES: Mapping[str, tuple[frozenset[str], frozenset[str]]] = {
     "hello": (frozenset({"device_token"}), frozenset({"last_seq", "epoch"})),
     "chat.send": (
         frozenset({"text", "client_msg_id"}),
-        frozenset({"conversation_id", "thinking", "attachment_ids", "context"}),
+        frozenset({"conversation_id", "thinking", "attachment_ids", "context", "project_id"}),
     ),
     "conversation.set": (frozenset({"conversation_id"}), frozenset({"thinking", "archived"})),
     "run.stop": (frozenset({"run_id"}), frozenset()),

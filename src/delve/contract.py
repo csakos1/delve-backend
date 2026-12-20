@@ -33,6 +33,9 @@ from delve.db.models import (
     NewsTopic,
     Note,
     NoteFolder,
+    Project,
+    ProjectFile,
+    ProjectMemory,
     Run,
     Schedule,
     TimelineEvent,
@@ -64,6 +67,7 @@ from delve.news import source_out as news_source_out
 from delve.news import topic_out as news_topic_out
 from delve.notes import DEFAULT_FOLDER_ID, folder_out, folder_stat_out, note_out
 from delve.persona import Persona, Section, Topic, persona_out, section_out, topic_out
+from delve.projects import file_out, memory_out, project_out
 from delve.schedules import schedule_out, schedule_run_out
 from delve.screen import parse_context
 from delve.serialize import (
@@ -320,6 +324,7 @@ def shapes() -> dict[str, Any]:
         "wake": _keys(wake_out("https://w.example", "t")),
         **_alert_shapes(),
         **_notes_shapes(),
+        **_projects_shapes(),
         "stats_gpu": {
             **_keys({"index": 0, "name": "n"}),
             "power": "stats_series",
@@ -545,6 +550,81 @@ def _notes_shapes() -> dict[str, Any]:
         ),
         "note_in": _keys(dict.fromkeys(_NOTE_IN, 1)),
         "note_new": _keys({"id": 1, "body": 1, "title": 1, "folder_id": 1, "created_at": 1}),
+    }
+
+
+def _projects_shapes() -> dict[str, Any]:
+    """PR1 (API 36). GET /api/v1/projects?archived= -> projects (in their order; counts:
+    chats, memory = accepted entries, proposals, files, bytes, last_active_at = the newest
+    chat's updated_at or null). POST /api/v1/projects project_in (name required; id: the
+    client's, so a retry is harmless: 201 made, 200 there) -> project; GET
+    /api/v1/projects/{id} -> project_detail (memory in every state by number, files, the
+    200 newest chats); PATCH -> project (archived: true hides it, false restores it; null
+    clears icon, color, default_preset, default_general_model, notes_folder_id,
+    machine_path); DELETE -> project_deleted (its memory and files go; chats: how many chats
+    are now without a project). default_kind: agent | general | code; machine_path, a
+    link's path: absolute or ~/... (400 invalid_path).
+    Memory: GET .../memory?state=a,b -> {data: [project_memory]}; POST .../memory
+    project_memory_in -> 201 project_memory (state accepted: the user's own; proposed: a
+    proposal, source handoff - accepted at once when the project's auto_accept_handoffs;
+    closes_id: a proposal to close that accepted entry); PATCH .../memory/{id}
+    project_memory_patch (state: proposed -> accepted | rejected, rejected -> accepted,
+    accepted -> closed with closed_note, closed -> accepted; else 409 invalid_transition;
+    accepting a proposal with closes_id closes that entry, its text the note); DELETE ->
+    204. kind: fact | decision | open | preference | todo; state: proposed | accepted |
+    rejected | closed; source: user | agent | handoff | digest; no: the entry's number in
+    the project (#1, #2, ...); by: the device's name or "agent".
+    Files: GET .../files -> {data: [project_file]}; POST .../files?filename=&cloud=&always=
+    (the raw body, type in Content-Type; 20 MB, a project 1 GB: 413 too_large |
+    project_full; 503 projects_no_store) -> 201 project_file; POST .../files/link
+    project_link_in -> 201 project_file (available false until a copy comes); PUT
+    .../files/{id}/content (raw body) -> project_file (a link's snapshot_at); GET
+    .../files/{id} -> the bytes (404 file_no_copy); GET .../files/{id}/text?offset=&limit=
+    -> project_file_text (409 no_text unless text_state is ok); PATCH .../files/{id}
+    project_file_patch (always: 409 too_large_for_always over 8000 characters, no_text)
+    -> project_file; DELETE -> 204. source: upload | link; text_state: none | pending |
+    ok | failed | unsupported (text from text files, PDF, DOCX)."""
+    from delve.api.projects import FilePatch, LinkBody, MemoryBody, MemoryPatch, ProjectNew
+    from delve.api.projects import ProjectPatch as Patch
+
+    pid = uuid.UUID(int=10)
+    project = Project(
+        id=pid, name="n", description="", instructions="", instructions_cloud=False,
+        default_kind="agent", local_only=False, auto_accept_handoffs=False, position=0,
+        memory_no=0, created_at=_T, updated_at=_T,
+    )  # fmt: skip
+    entry = ProjectMemory(
+        id=uuid.UUID(int=11), project_id=pid, no=1, kind="fact", text="t", state="accepted",
+        cloud=False, source="user", created_by="d", created_at=_T, updated_at=_T,
+    )  # fmt: skip
+    file = ProjectFile(
+        id=uuid.UUID(int=12), project_id=pid, name="f", source="upload", disk_name="f",
+        mime="text/plain", size_bytes=1, text_state="ok", cloud=False, always=False,
+        created_by="d", created_at=_T, updated_at=_T,
+    )  # fmt: skip
+
+    def fields(*models: type[Any]) -> dict[str, Any]:
+        keys: dict[str, Any] = _keys(dict.fromkeys({k for m in models for k in m.model_fields}, 1))
+        return keys
+
+    return {
+        "projects": {"data": "project[]", "updated_at": True},
+        "project": _keys(project_out(project)),
+        "project_detail": {
+            "project": "project",
+            "memory": "project_memory[]",
+            "files": "project_file[]",
+            "chats": "conversation[]",
+        },
+        "project_deleted": {"deleted": True, "chats": True},
+        "project_memory": _keys(memory_out(entry)),
+        "project_file": _keys(file_out(file)),
+        "project_file_text": _keys({"text": 1, "offset": 1, "chars": 1, "more": 1}),
+        "project_in": fields(ProjectNew, Patch),
+        "project_memory_in": fields(MemoryBody),
+        "project_memory_patch": fields(MemoryPatch),
+        "project_link_in": fields(LinkBody),
+        "project_file_patch": fields(FilePatch),
     }
 
 
