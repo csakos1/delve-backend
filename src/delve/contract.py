@@ -701,16 +701,36 @@ def _handoffs_shapes() -> dict[str, Any]:
     the check's findings - kind, value, closest; times: one per step - step, preset, s,
     prompt_tokens, completion_tokens); POST /api/v1/handoffs/{id}/cancel -> handoff (409
     not_open). status: queued | running | done | failed | cancelled; error: why it failed,
-    or where it could not be stored."""
+    or where it could not be stored.
+    AT1c (API 39). A project chat's handoff proposes for the project's memory, unless
+    handoff_in.memory is false: the user's decisions of section 3 (decision), the open
+    items of 5 (open), the next steps of 6 (todo), the user's requests of 8 (preference),
+    and for a consolidated one's closed N-items the closing of the memory's open entry
+    that starts with that N; what the replaced handoff had is not proposed again, nor a
+    text the memory has in any state. proposals: proposed, accepted (the project's
+    auto_accept_handoffs), skipped - null without a project or with memory false.
+    A push tells its end (kind handoff, the run_done setting).
+    GET /api/v1/conversations/{id}/handoff/plan?depth= -> handoff_plan (404 not_found, 409
+    empty_chat): the mode a request without one would get, previous_id, running (an open
+    handoff of the chat), tokens (the transcript's, chars / 2.4), loaded (the preset),
+    writers - per preset recommended (not one of DELVE_HANDOFF_AVOID), ctx, parts, est_s
+    (about, seconds) and est_max_s (with thorough's fix round), measured (from that
+    preset's past handoffs, else a default speed) -, suggest: a recommended preset when
+    the loaded one is not. GET /api/v1/handoff/template?depth=&mode=&language=&project=
+    &decision_from=&open_from= -> handoff_template: the prompts for a client that writes a
+    handoff itself (user: the user message's layout with {project}, {previous}, {facts},
+    {tag}, {source}; map: the notes prompt with {i} and {n})."""
     from delve.api.handoffs import HandoffNew
     from delve.db.models import Handoff
     from delve.handoffs import handoff_out
+    from delve.handoffs.text import template
 
     row = Handoff(
         id=uuid.UUID(int=20), conversation_id="c", status="queued", depth="detailed",
         mode="new", language="Hungarian", upto_message_id=1, step=0, steps=0, failures=0,
         created_by="d", created_at=_T, updated_at=_T, check={"count": 0, "kinds": {}},
-        work={"parts": 2, "fixed": {"kept": True, "before": 1, "after": 0}},
+        work={"parts": 2, "fixed": {"kept": True, "before": 1, "after": 0},
+              "proposals": {"proposed": 1, "accepted": 0, "skipped": 0}},
     )  # fmt: skip
     handoff = _keys(handoff_out(row))
     handoff["check"]["kinds"] = "object"
@@ -729,6 +749,43 @@ def _handoffs_shapes() -> dict[str, Any]:
             dict.fromkeys(("step", "preset", "s", "prompt_tokens", "completion_tokens"), 1)
         ),
         "handoff_in": _keys(dict.fromkeys(HandoffNew.model_fields, 1)),
+        "handoff_plan": {
+            **_keys(
+                dict.fromkeys(
+                    (
+                        "conversation_id",
+                        "project_id",
+                        "depth",
+                        "mode",
+                        "previous_id",
+                        "running",
+                        "tokens",
+                        "loaded",
+                        "suggest",
+                    ),
+                    1,
+                )
+            ),
+            "writers": "handoff_writer[]",
+        },
+        "handoff_writer": _keys(
+            dict.fromkeys(
+                (
+                    "preset",
+                    "model",
+                    "active",
+                    "usable",
+                    "recommended",
+                    "ctx",
+                    "parts",
+                    "est_s",
+                    "est_max_s",
+                    "measured",
+                ),
+                1,
+            )
+        ),
+        "handoff_template": {**_keys(template("detailed", "Hungarian")), "sections": "string[]"},
     }
 
 

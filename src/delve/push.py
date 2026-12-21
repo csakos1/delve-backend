@@ -97,6 +97,7 @@ from delve.db.models import (
     Card,
     Conversation,
     Device,
+    Handoff,
     Message,
     NewsItem,
     NewsTopic,
@@ -495,6 +496,11 @@ class PushService:
         if self.enabled:
             self._queue.put_nowait(_Job("news", str(item_id)))
 
+    def handoff(self, handoff_id: uuid.UUID) -> None:
+        """A handoff is written, or failed (AT1c); called by the HandoffService."""
+        if self.enabled:
+            self._queue.put_nowait(_Job("handoff", str(handoff_id)))
+
     def model_switch(self, state: str, *, to: str, back: str | None, at: str) -> None:
         """A model switch that did not work (M): "failed" - the previous model is loaded
         again, "down" - llama-server is not running. Called by the SystemService."""
@@ -584,6 +590,8 @@ class PushService:
                     await self._terminal(job.ref)
                 elif job.kind == "alert":
                     await self._alert(job.ref)
+                elif job.kind == "handoff":
+                    await self._handoff(job.ref)
                 else:
                     await self._run_done(job.ref)
             except asyncio.CancelledError:
@@ -671,6 +679,30 @@ class PushService:
         }
         await self._send(
             "run_done", "run_done", run_id, data, high=True, ttl_s=RUN_DONE_TTL_S,
+            collapse_key=None,
+        )  # fmt: skip
+
+    async def _handoff(self, ref: str) -> None:
+        """Goes with the `run_done` setting: it is the end of something the user started."""
+        async with self._sm() as s:
+            h = await s.get(Handoff, uuid.UUID(ref))
+            if h is None or h.status not in ("done", "failed"):
+                return
+            title = await _title(s, h.conversation_id)
+        proposals = (h.work or {}).get("proposals") or {}
+        data = {
+            "kind": "handoff",
+            "handoff_id": str(h.id),
+            "conversation_id": h.conversation_id,
+            "project_id": str(h.project_id) if h.project_id else "",
+            "title": title,
+            "status": h.status,
+            "findings": str((h.check or {}).get("count", 0)),
+            "proposals": str(proposals.get("proposed", 0)),
+            "error": clip(h.error, PREVIEW_CHARS) if h.status == "failed" else "",
+        }
+        await self._send(
+            "run_done", "handoff", ref, data, high=True, ttl_s=RUN_DONE_TTL_S,
             collapse_key=None,
         )  # fmt: skip
 

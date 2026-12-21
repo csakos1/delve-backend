@@ -504,6 +504,14 @@ class SystemService:
             self._presets_error = err
             return None
 
+    async def listing(self) -> dict[str, Any] | None:
+        """The presets as the app lists them (`active`, `models`), None when not known."""
+        raw = await self._listing()
+        if raw is None:
+            return None
+        active = raw.get("active")
+        return {"active": active, "models": [model_out(m, active) for m in raw["models"]]}
+
     def _label_of(self, listing: dict[str, Any] | None, name: str | None) -> str | None:
         row = _preset(listing, name)
         if row is None:

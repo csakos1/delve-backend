@@ -282,6 +282,11 @@ class Settings(BaseSettings):
     handoff_call_timeout_s: Annotated[float, Field(gt=0, le=7200)] = Field(
         default=1800.0, validation_alias=_env("DELVE_HANDOFF_CALL_TIMEOUT_S")
     )
+    # AT1c: presets a handoff should not be written with (parts of their names, comma
+    # separated - decision 2778); the app offers a recommended one instead.
+    handoff_avoid: str = Field(
+        default="ornith,deepseek", validation_alias=_env("DELVE_HANDOFF_AVOID")
+    )
     bind: str = Field(default="127.0.0.1:8700", validation_alias=_env("DELVE_BIND"))
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = Field(
         default="INFO", validation_alias=_env("DELVE_LOG_LEVEL")

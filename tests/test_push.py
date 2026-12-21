@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from delve.app import create_app
 from delve.auth import create_device, set_fcm_token
 from delve.config import Settings
-from delve.db.models import Device, NewsItem, NewsTopic, PushLog
+from delve.db.models import Conversation, Device, Handoff, Message, NewsItem, NewsTopic, PushLog
 from delve.push import (
     OUTBOX_SIZE,
     FcmClient,
@@ -843,3 +843,62 @@ def test_a_push_frame_reaches_the_socket(client: TestClient, token: str) -> None
         assert ws.receive_json() == frame
         ws.send_json({"type": "ping", "id": 1, "data": {}})
         assert ws.receive_json()["type"] == "pong"
+
+
+@pg
+async def test_a_handoffs_end_is_pushed(rig: Rig) -> None:
+    now = datetime.now(UTC)
+    done, failed, open_ = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    async with rig.h.db() as s:
+        s.add(Conversation(id="c_h", title="Pi-thermo", created_at=now, updated_at=now))
+        await s.flush()
+        s.add(Message(conversation_id="c_h", role="user", content="x", created_at=now))
+        common = {
+            "conversation_id": "c_h",
+            "depth": "detailed",
+            "mode": "new",
+            "language": "Hungarian",
+            "upto_message_id": 1,
+            "step": 1,
+            "steps": 1,
+            "failures": 0,
+            "created_by": "pixel",
+            "created_at": now,
+            "updated_at": now,
+        }
+        s.add(
+            Handoff(
+                id=done,
+                status="done",
+                text="## 1. Cél",
+                check={"count": 2, "kinds": {}},
+                work={"proposals": {"proposed": 3, "accepted": 0, "skipped": 1}},
+                **common,
+            )
+        )
+        s.add(Handoff(id=failed, status="failed", error="llama: timeout", **common))
+        s.add(Handoff(id=open_, status="running", **common))
+        await s.commit()
+    rig.push.handoff(done)
+    rig.push.handoff(failed)
+    rig.push.handoff(open_)  # not over: nothing
+    rig.push.handoff(uuid.uuid4())
+    await rig.drain()
+    first, second = rig.google.sends
+    assert first["token"] == "fcm-pixel" and first["android"]["priority"] == "HIGH"
+    assert first["data"] == {
+        "kind": "handoff",
+        "handoff_id": str(done),
+        "conversation_id": "c_h",
+        "project_id": "",
+        "title": "Pi-thermo",
+        "status": "done",
+        "findings": "2",
+        "proposals": "3",
+        "error": "",
+    }
+    assert second["data"]["status"] == "failed" and second["data"]["error"] == "llama: timeout"
+    assert [(k, r) for k, r, _ in await rig.log()] == [
+        ("handoff", str(done)),
+        ("handoff", str(failed)),
+    ]  # the device with run_done off got none

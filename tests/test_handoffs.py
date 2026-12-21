@@ -9,7 +9,8 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -153,7 +154,7 @@ def test_the_check_skips_patterns_and_softens_made_up_paths() -> None:
 
 def test_prompt_v2_1() -> None:
     sp = tx.fold(tx.system_prompt("detailed", "Hungarian"))
-    assert tx.PROMPT_VERSION == "v2.2" and "10. Lezárt" not in sp
+    assert tx.PROMPT_VERSION == "v2.3" and "10. Lezárt" not in sp
     assert "in the user's voice to the new assistant" in sp and "Never address the user" in sp
     assert "also when its result still waits for an approval" in sp
     assert "nothing inferred" in sp and "not even old, revoked or invalid ones" in sp
@@ -282,14 +283,15 @@ async def hs(
     llama = LlamaClient("http://llama", transport=StreamingASGITransport(fl.app))
     mono = Clock()
     woke: list[int] = []
+    now = [NOW]  # a test that needs an order in time moves it on
     svc = HandoffService(
         db, hub, llama, notes=notes, projects=projects, context=65_536,
-        wake=lambda: woke.append(1), clock=lambda: NOW, mono=mono,
+        wake=lambda: woke.append(1), clock=lambda: now[0], mono=mono,
     )  # fmt: skip
     try:
         yield {
             "svc": svc, "projects": projects, "notes": notes, "mono": mono, "woke": woke,
-            "llama": llama,
+            "llama": llama, "now": now,
         }  # fmt: skip
     finally:
         await projects.close()
@@ -613,7 +615,7 @@ def test_api(client: TestClient, token: str, fake: FakeHermes, llama: FakeLlama)
 
 def test_contract_has_the_handoffs() -> None:
     doc = json.loads((Path(__file__).resolve().parents[1] / "docs" / "contract.json").read_text())
-    assert doc["api_revision"] >= 38
+    assert doc["api_revision"] >= 39
     assert "handoff_id" in doc["shapes"]["conversation"]
     assert {"restored", "previous_id", "continued_in"} <= set(doc["shapes"]["handoff"])
     assert "superseded" in doc["shapes"]["project_file"]
@@ -764,7 +766,7 @@ async def test_the_next_handoff_of_a_chat_replaces_the_first_and_loses_nothing(
     assert new.name in block and "(+1 older handoffs that newer ones replaced" in block
     assert block.count("- Átadó – Pi-thermo") == 1
     doc = (await projects.locate(P1, two.file_id))[1].read_text()
-    assert "· detailed · összevont · prompt v2.2*" in doc and "open_restored: N7" in doc
+    assert "· detailed · összevont · prompt v2.3*" in doc and "open_restored: N7" in doc
 
     third = await svc.request("c_1", mode="new", by="pixel")  # from the chat alone
     assert third["mode"] == "new" and third["previous_id"] is None
@@ -911,3 +913,217 @@ async def test_a_llama_with_the_short_slots_form_does_not_hold_a_handoff(
     fl.slot = {"id": 0}  # nothing to tell from
     with pytest.raises(LlamaUnavailable):
         await llama.busy()
+
+
+# --- the memory, the plan, the template (AT1c) -------------------------------------------------
+
+RICH = (
+    GOOD.replace("6. döntés (felhasználó): a push vár.",
+                 "6. A push vár (döntés (felhasználó) – este tolja fel).\n"
+                 "7. javaslat (asszisztens): 30 nap megőrzés – nincs válasz.")
+    .replace("```bash\ncd ~/src/pi-thermo && git push\n```",
+             "1. Push:\n```bash\ncd ~/src/pi-thermo && git push\n```\n"
+             "2. A Grafana-tokent a felhasználó hozza.")
+    .replace("## 8. A felhasználó kérései erre a feladatra\n—",
+             "## 8. A felhasználó kérései erre a feladatra\n- Rövid válaszok.")
+)  # fmt: skip
+
+
+def test_what_a_handoff_proposes_for_the_memory() -> None:
+    assert tx.memory_items(GOOD) == [
+        {"kind": "decision", "text": "4 °C a határ."},
+        {"kind": "decision", "text": "a push vár."},
+        {"kind": "open", "text": "N7. `offset_c = -0.8` – javaslat (asszisztens), nincs válasz."},
+    ]
+    rich = tx.memory_items(RICH)
+    assert [(i["kind"], i["text"]) for i in rich] == [
+        ("decision", "4 °C a határ."),
+        ("decision", "A push vár – este tolja fel."),  # the assistant's proposal is not taken
+        ("open", "N7. `offset_c = -0.8` – javaslat (asszisztens), nincs válasz."),
+        ("todo", "Push:\n```bash\ncd ~/src/pi-thermo && git push\n```"),
+        ("todo", "A Grafana-tokent a felhasználó hozza."),
+        ("preference", "Rövid válaszok."),
+    ]
+    # a consolidated one: only what is new, and the closing of what it closed
+    closed = NEXT + "- N7: az offset marad 0 – a felhasználó döntött.\n- a push: kész.\n"
+    assert tx.memory_items(closed, GOOD) == [
+        {"kind": "decision", "text": "30 nap megőrzés."},
+        {"kind": "open", "text": "N8. A riasztás csatornája – nincs válasz."},
+        {"kind": "open", "text": "N7: az offset marad 0 – a felhasználó döntött.",
+         "closes_open": 7},
+    ]  # fmt: skip
+    back, _ = tx.restore_open(NEXT, GOOD)  # an item put back is the previous one's
+    assert [i["text"][:2] for i in tx.memory_items(back, GOOD) if i["kind"] == "open"] == ["N8"]
+    assert tx.items_of("Próza.\n\n—\n- egy\n  folytatás\n\nmég próza\n2) kettő") == [
+        "egy\nfolytatás", "kettő",
+    ]  # fmt: skip
+
+
+@pg
+async def test_a_project_chats_handoff_proposes_for_the_memory(
+    db: async_sessionmaker[AsyncSession], hs: dict[str, Any], fl: FakeLlama
+) -> None:
+    svc: HandoffService = hs["svc"]
+    projects: ProjectService = hs["projects"]
+    told: list[uuid.UUID] = []
+    svc._notify = told.append
+    await _project_chat(db, hs)
+    fl.reply = lambda body: RICH
+    first = await svc.request("c_1", by="pixel")
+    await _drain(svc)
+    out = (await svc.get(uuid.UUID(first["id"])))["handoff"]
+    assert out["status"] == "done"
+    assert out["proposals"] == {"proposed": 6, "accepted": 0, "skipped": 0}
+    assert told == [uuid.UUID(first["id"])]
+    rows = await projects.memory(P1)
+    assert {(r["kind"], r["state"], r["source"], r["conversation_id"]) for r in rows} == {
+        (k, "proposed", "handoff", "c_1") for k in ("decision", "open", "todo", "preference")
+    }
+    n7 = next(r for r in rows if r["text"].startswith("N7."))
+    await projects.update_memory(P1, uuid.UUID(n7["id"]), {"state": "accepted"}, by="pixel")
+
+    # the next one: what is new, and the closing of the open entry it closed
+    closed = NEXT + "- N7: az offset marad 0 – a felhasználó döntött.\n"
+    fl.reply = lambda body: closed
+    second = await svc.request("c_1", by="pixel")
+    await _drain(svc)
+    out2 = (await svc.get(uuid.UUID(second["id"])))["handoff"]
+    assert out2["mode"] == "consolidated"
+    # 30 nap, N8, the closing of N7 - and "a push vár.", which the model worded anew
+    assert out2["proposals"] == {"proposed": 4, "accepted": 0, "skipped": 0}
+    rows = await projects.memory(P1)
+    closing = next(r for r in rows if r["text"].startswith("N7: az offset marad"))
+    assert closing["closes_id"] == n7["id"] and closing["state"] == "proposed"
+    assert sum(r["text"] == "4 °C a határ." for r in rows) == 1  # kept: not proposed again
+
+    # the same closing again is skipped; without memory nothing is proposed
+    hs["now"][0] = NOW + timedelta(minutes=1)
+    third = await svc.request("c_1", mode="new", by="pixel")
+    await _drain(svc)
+    out3 = (await svc.get(uuid.UUID(third["id"])))["handoff"]
+    assert out3["proposals"] == {"proposed": 0, "accepted": 0, "skipped": 4}
+    hs["now"][0] = NOW + timedelta(minutes=2)
+    fourth = await svc.request("c_1", mode="new", memory=False, by="pixel")
+    await _drain(svc)
+    assert (await svc.get(uuid.UUID(fourth["id"])))["handoff"]["proposals"] is None
+    assert len(told) == 4
+
+    # a project that accepts its handoffs' proposals: the closing closes the entry at once
+    await projects.update(P1, {"auto_accept_handoffs": True}, by="pixel")
+    again = closed + "- N8: megválaszolva – ntfy.\n"
+    fl.reply = lambda body: again
+    await projects.update_memory(
+        P1, uuid.UUID(next(r["id"] for r in rows if r["text"].startswith("N8."))),
+        {"state": "accepted"}, by="pixel",
+    )  # fmt: skip
+    hs["now"][0] = NOW + timedelta(minutes=5)  # after the others: it replaces the newest
+    fifth = await svc.request("c_1", by="pixel")
+    await _drain(svc)
+    out5 = (await svc.get(uuid.UUID(fifth["id"])))["handoff"]
+    assert out5["proposals"]["accepted"] == 1, out5["proposals"]
+    rows = await projects.memory(P1)
+    assert next(r for r in rows if r["text"].startswith("N8."))["state"] == "closed"
+
+    await _seed(db, "c_2")  # no project: nothing to propose to
+    plain = await svc.request("c_2", by="pixel")
+    await _drain(svc)
+    assert (await svc.get(uuid.UUID(plain["id"])))["handoff"]["proposals"] is None
+
+
+def test_about_how_long_a_handoff_takes() -> None:
+    assert tx.estimate_s(60_000, 1, "detailed", 600.0) == (155, 155)
+    assert tx.estimate_s(60_000, 1, "thorough", 600.0) == (155, 310)
+    one, _ = tx.estimate_s(240_000, 1, "detailed", 600.0)
+    eight, _ = tx.estimate_s(240_000, 8, "detailed", 600.0)
+    assert eight > one  # parts do not make it faster (the PR0 finding)
+    assert tx.speed_of("flashnext-strata-128k") == 1500.0 and tx.speed_of("qwen4-x") == 600.0
+    rates = tx.writer_rates(
+        [
+            {"step": "write", "preset": "a", "s": 10.0, "prompt_tokens": 5000,
+             "completion_tokens": 50},
+            {"step": "write", "preset": "a", "s": 0, "prompt_tokens": 9},
+            {"step": "write", "preset": None, "s": 3.0, "prompt_tokens": 9},
+        ]
+    )  # fmt: skip
+    assert rates == {"a": 600.0}
+
+
+@pg
+async def test_the_plan_of_a_handoff(
+    db: async_sessionmaker[AsyncSession], hub: EventHub, hs: dict[str, Any], fl: FakeLlama
+) -> None:
+    @dataclass
+    class Active:
+        preset: str | None
+
+    loaded = Active("ornith15-35b-a3b-apex-256k")
+
+    async def active() -> Active:
+        return loaded
+
+    async def presets() -> dict[str, Any]:
+        return {
+            "active": loaded.preset,
+            "models": [
+                {"name": "qwen4-35b-a3b-q6-256k", "model": "Qwen4", "ctx": 262144, "usable": True},
+                {"name": "ornith15-35b-a3b-apex-256k", "model": "Ornith", "ctx": 262144,
+                 "usable": True},
+                {"name": "flashnext-strata-128k", "model": "Flash-Next", "ctx": 131072,
+                 "usable": True},
+                {"name": "deepseek-maya-128k", "model": "DeepSeek", "ctx": 131072,
+                 "usable": False},
+            ],
+        }  # fmt: skip
+
+    svc = HandoffService(
+        db, hub, hs["llama"], notes=hs["notes"], projects=hs["projects"], context=65_536,
+        active_model=active, presets=presets, avoid=["ornith", " DeepSeek "],
+        clock=lambda: NOW, mono=hs["mono"],
+    )  # fmt: skip
+    with pytest.raises(HandoffError) as exc:
+        await svc.plan("c_9")
+    assert exc.value.status == 404
+    await _seed(db, paste=3000)
+    plan = await svc.plan("c_1")
+    assert (plan["mode"], plan["previous_id"], plan["running"]) == ("new", None, None)
+    assert plan["loaded"] == "ornith15-35b-a3b-apex-256k" and plan["tokens"] > 80_000
+    by = {w["preset"]: w for w in plan["writers"]}
+    assert [w["recommended"] for w in plan["writers"]] == [True, False, True, False]
+    assert by["ornith15-35b-a3b-apex-256k"]["active"] and not by["qwen4-35b-a3b-q6-256k"]["active"]
+    assert by["qwen4-35b-a3b-q6-256k"]["parts"] == 1 and by["flashnext-strata-128k"]["parts"] > 1
+    assert by["flashnext-strata-128k"]["est_s"] < by["qwen4-35b-a3b-q6-256k"]["est_s"]
+    assert not any(w["measured"] for w in plan["writers"])
+    assert plan["suggest"] == "flashnext-strata-128k"  # the fastest recommended one
+    thorough = await svc.plan("c_1", depth="thorough")
+    w = thorough["writers"][0]
+    assert w["est_max_s"] > w["est_s"] == by["qwen4-35b-a3b-q6-256k"]["est_s"]
+
+    loaded.preset = "qwen4-35b-a3b-q6-256k"
+
+    def slow(body: dict[str, Any]) -> str:
+        hs["mono"].t += 12.0  # a call takes its time: the preset's speed is known after
+        return GOOD
+
+    fl.reply = slow
+    first = await svc.request("c_1", by="pixel")
+    assert (await svc.plan("c_1"))["running"] == first["id"]
+    await _drain(svc)
+    plan = await svc.plan("c_1")
+    assert (plan["mode"], plan["previous_id"], plan["suggest"]) == (
+        "consolidated", first["id"], None,
+    )  # fmt: skip
+    assert {w["preset"]: w["measured"] for w in plan["writers"]}["qwen4-35b-a3b-q6-256k"]
+
+
+def test_the_template_for_a_client_that_writes_one_itself(client: TestClient, token: str) -> None:
+    t = tx.template("brief", "Hungarian", mode="consolidated", decision_from=7, open_from=3)
+    assert t["version"] == tx.PROMPT_VERSION and t["sections"][-1] == "10. Lezárt"
+    assert "the new ones from 7. on" in t["system"] and "{i}" in t["map"]
+    assert "{language}" not in t["map"] and t["max_tokens"] == 3000
+    assert t["user"].format(project="", previous="", facts="f", tag="conversation", source="x")
+    r = client.get("/api/v1/handoff/template?mode=consolidated&project=true", headers=auth(token))
+    assert r.status_code == 200 and "## 10. Lezárt" in r.json()["system"]
+    assert "is the project's memory" in tx.fold(r.json()["system"])
+    assert client.get("/api/v1/handoff/template?depth=huge", headers=auth(token)).status_code == 422
+    r = client.get("/api/v1/conversations/c_9/handoff/plan", headers=auth(token))
+    assert r.status_code == 404

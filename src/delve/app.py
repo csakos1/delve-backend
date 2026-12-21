@@ -237,6 +237,9 @@ def create_app(
             active_model=system.active_model,
             context=settings.agent_context,
             call_timeout_s=settings.handoff_call_timeout_s,
+            notify=push.handoff,
+            presets=system.listing,
+            avoid=settings.handoff_avoid.split(","),
             wake=manager.wake,
         )
         app.state.handoffs = handoffs

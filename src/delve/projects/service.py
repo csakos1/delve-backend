@@ -11,9 +11,10 @@ import hashlib
 import logging
 import mimetypes
 import os
+import re
 import shutil
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1191,6 +1192,81 @@ class ProjectService:
         )  # fmt: skip
         await self._new_entry(s, project, new, text, AGENT, self._now())
         return "ok"
+
+    async def propose_from_handoff(
+        self,
+        project_id: uuid.UUID,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        conversation_id: str | None,
+        by: str,
+    ) -> dict[str, int]:
+        """A handoff's proposals for the memory (decision 2767): each `{kind, text}` a
+        proposal - accepted at once where the project's `auto_accept_handoffs` is on -,
+        each `{kind, text, closes_open: n}` a proposal to close the accepted open entry
+        that starts with `N<n>`. Skipped: a text the memory has in any state (a rejected
+        one does not come back), a closing with no such open entry or one already asked
+        for, and what is over the project's waiting proposals. -> proposed, accepted,
+        skipped."""
+        out = {"proposed": 0, "accepted": 0, "skipped": 0}
+        if not items:
+            return out
+        now = self._now()
+        async with self._lock, self._sm() as s:
+            project = await self._project(s, project_id, lock=True)
+            if project.archived_at is not None:
+                return {**out, "skipped": len(items)}
+            rows = list(
+                (
+                    await s.execute(
+                        select(ProjectMemory).where(ProjectMemory.project_id == project_id)
+                    )
+                ).scalars()
+            )
+            have = {r.text for r in rows}
+            waiting = sum(r.state == "proposed" for r in rows)
+            closing = {r.closes_id for r in rows if r.closes_id and r.state == "proposed"}
+            for item in items:
+                text = clean_text(str(item.get("text") or ""), MEMORY_TEXT_MAX)
+                kind = item.get("kind")
+                closes: uuid.UUID | None = None
+                if item.get("closes_open") is not None:
+                    mark = re.compile(rf"^\W*N{int(item['closes_open'])}\b")
+                    target = next(
+                        (r for r in rows
+                         if r.kind == "open" and r.state == "accepted" and r.closes_id is None
+                         and mark.match(r.text)),
+                        None,
+                    )  # fmt: skip
+                    if target is None or target.id in closing:
+                        out["skipped"] += 1
+                        continue
+                    closes = target.id
+                if (
+                    not text or kind not in MEMORY_KINDS or text in have
+                    or (waiting >= PROPOSALS_MAX and not project.auto_accept_handoffs)
+                ):  # fmt: skip
+                    out["skipped"] += 1
+                    continue
+                new = MemoryNew(
+                    str(kind), text, state="proposed", source="handoff",
+                    conversation_id=conversation_id, closes_id=closes,
+                )  # fmt: skip
+                row = await self._new_entry(s, project, new, text, by, now)
+                have.add(text)
+                if row.state == "accepted":
+                    out["accepted"] += 1
+                    if closes is not None:  # closed now: no longer an open entry
+                        rows = [r for r in rows if r.id != closes]
+                else:
+                    out["proposed"] += 1
+                    waiting += 1
+                    if closes is not None:
+                        closing.add(closes)
+            await s.commit()
+        if out["proposed"] or out["accepted"]:
+            self._changed(project_id, "memory", by)
+        return out
 
     # --- the mirror
 

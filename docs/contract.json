@@ -1,5 +1,5 @@
 {
-  "api_revision": 38,
+  "api_revision": 39,
   "rest": [
     {
       "method": "GET",
@@ -98,6 +98,13 @@
     },
     {
       "method": "GET",
+      "path": "/api/v1/conversations/{conversation_id}/handoff/plan",
+      "query": [
+        "depth"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/conversations/{conversation_id}/messages",
       "query": [
         "before",
@@ -152,6 +159,18 @@
       "method": "POST",
       "path": "/api/v1/devices/register",
       "query": []
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/handoff/template",
+      "query": [
+        "decision_from",
+        "depth",
+        "language",
+        "mode",
+        "open_from",
+        "project"
+      ]
     },
     {
       "method": "GET",
@@ -1837,6 +1856,11 @@
       "presets": true,
       "previous_id": true,
       "project_id": true,
+      "proposals": {
+        "accepted": true,
+        "proposed": true,
+        "skipped": true
+      },
       "redacted": true,
       "restored": true,
       "started_at": true,
@@ -1869,7 +1893,48 @@
     "handoff_in": {
       "depth": true,
       "language": true,
+      "memory": true,
       "mode": true
+    },
+    "handoff_plan": {
+      "conversation_id": true,
+      "depth": true,
+      "loaded": true,
+      "mode": true,
+      "previous_id": true,
+      "project_id": true,
+      "running": true,
+      "suggest": true,
+      "tokens": true,
+      "writers": "handoff_writer[]"
+    },
+    "handoff_writer": {
+      "active": true,
+      "ctx": true,
+      "est_max_s": true,
+      "est_s": true,
+      "measured": true,
+      "model": true,
+      "parts": true,
+      "preset": true,
+      "recommended": true,
+      "usable": true
+    },
+    "handoff_template": {
+      "chars_per_token": true,
+      "depth": true,
+      "fix": true,
+      "language": true,
+      "map": true,
+      "map_max_tokens": true,
+      "max_tokens": true,
+      "mode": true,
+      "part_tokens": true,
+      "restored_mark": true,
+      "sections": "string[]",
+      "system": true,
+      "user": true,
+      "version": true
     },
     "stats_gpu": {
       "index": true,

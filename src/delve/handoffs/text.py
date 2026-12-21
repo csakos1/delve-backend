@@ -25,10 +25,10 @@ from __future__ import annotations
 import difflib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-PROMPT_VERSION = "v2.2"
+PROMPT_VERSION = "v2.3"
 CHARS_PER_TOKEN = 2.4  # no tokenizer here: a careful ratio (Strata has none either)
 MAP_RATIO = 0.55  # of the model's window: above it the chat goes in parts (2746)
 PART_TOKENS = 30_000
@@ -75,7 +75,10 @@ Rules
    fact); "javaslat (asszisztens)" for what the assistant only proposed and the user did
    not confirm. Silence is not confirmation. When the assistant asked something and the
    user did not answer, the question is open (section 5). Never attribute the assistant's
-   words, questions or proposals to the user.
+   words, questions or proposals to the user. Example: the user says "jegyezd fel, hogy a
+   próba sikeres volt" - recording it is "döntés (felhasználó)", even while the note waits
+   for the user's approval in the app. What the assistant looked up, read or reported is
+   not a decision of anybody: it is state (section 2).
 5. Latest state wins: when something changed during the conversation, give the final
    state; mention the earlier one only where knowing it prevents a mistake.
 6. Keep negative knowledge: what was tried and did not work, and why; rejected options
@@ -102,7 +105,8 @@ The task, and what "done" means.
 What is done, what is in progress, what has not started - concretely (file, commit,
 version, measured value).
 ## 3. Döntések
-Numbered; who decided (the user, or only a proposal), one line of reason each.
+Numbered; only choices and instructions - never facts or findings (those are section 2);
+who decided (the user, or only a proposal), one line of reason each.
 ## 4. Elvetett / nem működött
 What was tried and why it did not work; rejected options with the reason.
 ## 5. Nyitott kérdések és kockázatok
@@ -116,7 +120,8 @@ that the next chat may need - verbatim.
 Only what the user explicitly asked for or stated about style, constraints and standing
 requests - nothing inferred; "—" if none.
 ## 9. Indító üzenet
-2-5 sentences the user sends as the first message of the new chat, written in the user's
+2-5 sentences the user sends as the first message of the new chat, in the first person
+as the user ("megnéztem", "kérlek, nézd meg") - never "a felhasználó" -, written in the user's
 voice to the new assistant: where the work stands, what comes next, what to do or ask
 first. Never address the user, never repeat the conversation's first message.{extra_sections}
 Write "—" under a section that has nothing. Number the decisions {decisions} and the open
@@ -799,3 +804,177 @@ def document(title: str, meta: str, text: str, facts: str, check: dict[str, Any]
         f"# Átadó – {title}\n\n*{meta}*{warn}\n\n{text.strip()}\n\n---\n\n"
         f"## Melléklet: Gépi adatok\n\n{facts}\n"
     )
+
+
+# --- what a handoff proposes for its project's memory (2767, AT1c) ----------------------------
+
+PROPOSE_MAX = 24  # a handoff's proposals; what is over is told (`skipped`)
+ITEM = re.compile(r"^\s*(?:[-*+]\s+|\d{1,4}[.)]\s+|(?=(?:\*\*|__)?N\d{1,6}\b))")
+LIST_NO = re.compile(r"^\s*(?:[-*+]\s+|\d{1,4}[.)]\s+)")
+BY_USER = re.compile(r"döntés\s*\(\s*felhasználó\s*\)", re.IGNORECASE)
+BY_USER_LABEL = re.compile(
+    r"\s*[-–—:(]?\s*\**döntés\s*\(\s*felhasználó\s*\)\**\s*[),:–—-]?\s*", re.IGNORECASE
+)
+NOTHING = ("", "—", "-", "–")
+USER_TEMPLATE = (
+    "{project}{previous}<facts>\n{facts}\n</facts>\n\n<{tag}>\n{source}\n</{tag}>\n\n"
+    "Write the handoff now."
+)
+
+
+def items_of(body: str) -> list[str]:
+    """The list items of a section's body: an item starts at a bullet, a number or an
+    `N…`, and goes on to the next one or an empty line. Prose outside a list is no item."""
+    out: list[list[str]] = []
+    cur: list[str] | None = None
+    fenced = False
+    for line in body.split("\n"):
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+            if cur is not None:
+                cur.append(line.rstrip())
+            continue
+        if fenced:
+            if cur is not None:
+                cur.append(line.rstrip())
+        elif not line.strip() or line.lstrip().startswith("#"):
+            cur = None
+        elif ITEM.match(line):
+            cur = [LIST_NO.sub("", line, count=1).strip()]
+            out.append(cur)
+        elif cur is not None:
+            cur.append(line.strip())
+    return [t for t in ("\n".join(c).strip() for c in out) if t not in NOTHING]
+
+
+def _same(text: str) -> str:
+    """An item as compared with another: no marks, no spaces, no case."""
+    return re.sub(r"[\s*_`]+", " ", text.replace(RESTORED, "")).strip().casefold()
+
+
+def memory_items(text: str, previous: str | None = None) -> list[dict[str, Any]]:
+    """What a handoff proposes for its project's memory (decision 2767): the user's
+    decisions of section 3 (`decision` - the assistant's proposals are not), the open
+    items of 5 (`open`, with their `N…`), the next steps of 6 (`todo`), the user's requests
+    of 8 (`preference`); and of a consolidated one's section 10 the closed `N…` items
+    (`closes_open`: that number - the memory's open entry is proposed to be closed).
+    `previous`: the handoff it replaced - what that one had already is not proposed again."""
+    before: dict[int, set[str]] = {}
+    if previous:
+        before = {no: {_same(i) for i in items_of(section(previous, no))} for no in (3, 5, 6, 8)}
+    out: list[dict[str, Any]] = []
+
+    def add(no: int, kind: str, item: str, shown: str | None = None) -> None:
+        if _same(item) in before.get(no, ()) or RESTORED in item:
+            return
+        out.append({"kind": kind, "text": (shown or item).strip()})
+
+    for item in items_of(section(text, 3)):
+        if BY_USER.search(item):
+            shown = BY_USER_LABEL.sub(" – ", item, count=1).strip(" –—-:")
+            if shown.count(")") > shown.count("("):  # the label stood in a parenthesis
+                at = shown.rfind(")")
+                shown = shown[:at] + shown[at + 1 :]
+            add(3, "decision", item, shown)
+    for item in items_of(section(text, 5)):
+        add(5, "open", item)
+    for item in items_of(section(text, 6)):
+        add(6, "todo", item)
+    for item in items_of(section(text, 8)):
+        add(8, "preference", item)
+    if previous:
+        was_open = open_items(previous)
+        for item in items_of(section(text, 10)):
+            for no in dict.fromkeys(int(x) for x in OPEN_NO.findall(item)):
+                if no in was_open:
+                    out.append({"kind": "open", "text": item, "closes_open": no})
+                    break
+    return out
+
+
+# --- how long it will take (2778, AT1c) ------------------------------------------------------
+
+# cold prompt tokens a second where no handoff of the preset tells (the PR0 measurements)
+SPEEDS = (("strata", 1500.0), ("ornith", 1500.0), ("deepseek", 140.0))
+SPEED_DEFAULT = 600.0
+GEN_WEIGHT = 20.0  # a written token takes about as long as this many read ones
+OUT_TOKENS = {"brief": 700, "detailed": 1_600, "thorough": 1_600}
+NOTE_TOKENS = 600  # a part's notes, about
+
+
+def speed_of(preset: str) -> float:
+    name = preset.casefold()
+    return next((v for k, v in SPEEDS if k in name), SPEED_DEFAULT)
+
+
+def writer_rates(times: Iterable[Mapping[str, Any]]) -> dict[str, float]:
+    """Per preset the weighted tokens a second its past handoff steps made
+    (`prompt_tokens + GEN_WEIGHT * completion_tokens` over `s`)."""
+    work: dict[str, float] = {}
+    secs: dict[str, float] = {}
+    for t in times:
+        preset, s = t.get("preset"), t.get("s")
+        if not isinstance(preset, str) or not isinstance(s, int | float) or s <= 0:
+            continue
+        tokens = (t.get("prompt_tokens") or 0) + GEN_WEIGHT * (t.get("completion_tokens") or 0)
+        if tokens <= 0:
+            continue
+        work[preset] = work.get(preset, 0.0) + tokens
+        secs[preset] = secs.get(preset, 0.0) + float(s)
+    return {p: work[p] / secs[p] for p in work}
+
+
+def estimate_s(tokens: int, parts: int, depth: str, rate: float) -> tuple[int, int]:
+    """About how long a handoff of `tokens` takes at `rate` weighted tokens a second: (as
+    a rule, at most) - the second with `thorough`'s fix round, which runs only when the
+    check finds something. Rounded up to 5 s."""
+    out = OUT_TOKENS[depth]
+    read, written, last = float(tokens), float(out), float(tokens)
+    if parts > 1:  # the notes of all parts but the last, then the notes and the last part
+        notes = float((parts - 1) * NOTE_TOKENS)
+        read, written, last = tokens + notes, notes + out, tokens / parts + notes
+    base = (read + GEN_WEIGHT * written) / rate
+    fix = (last + GEN_WEIGHT * out) / rate if depth == "thorough" else 0.0
+
+    def up(x: float) -> int:
+        return int(-(-x // 5) * 5)
+
+    return up(base), up(base + fix)
+
+
+def template(
+    depth: str,
+    language: str,
+    *,
+    mode: str = "new",
+    with_project: bool = False,
+    decision_from: int | None = None,
+    open_from: int | None = None,
+) -> dict[str, Any]:
+    """The prompts as a client that writes a handoff itself needs them (a General chat's,
+    on the phone - decision 2739): the system prompt for these choices, the user message's
+    layout, the notes prompt of a long chat's parts and the fix prompt, with what bounds
+    them."""
+    return {
+        "version": PROMPT_VERSION,
+        "depth": depth,
+        "mode": mode,
+        "language": language,
+        "system": system_prompt(
+            depth,
+            language,
+            mode=mode,
+            decision_from=decision_from,
+            open_from=open_from,
+            with_project=with_project,
+        ),
+        "user": USER_TEMPLATE,
+        "map": MAP_PROMPT.replace("{language}", language),
+        "fix": fix_prompt(language),
+        "sections": [*SECTIONS, *((CLOSED,) if mode == "consolidated" else ())],
+        "max_tokens": WRITE_MAX_TOKENS[depth],
+        "map_max_tokens": MAP_MAX_TOKENS,
+        "part_tokens": PART_TOKENS,
+        "chars_per_token": CHARS_PER_TOKEN,
+        "restored_mark": RESTORED,
+    }

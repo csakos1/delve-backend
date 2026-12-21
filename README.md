@@ -59,6 +59,7 @@ fixtures) lives in [`delve-infra`](https://github.com/csakos1/delve-infra).
 | 35 | Projects (PR1a-2, API 36): what a project's chat is told - the project's block pinned at its first run after the personal profile (from the stable to the changing, the memory last within ~3K tokens), the changes since then before a later run's input (`runs.project_delta`); the mirror the agent reads (`/var/lib/delve-projects`: `index.json`, each project's `project.json`, `index.md`, `memory.md`, its chats' text); the agent's proposals from `projects.jsonl`; search in a project's memory, files and chats; what a General chat may send (`/context`, only the Cloud-marked parts); the block's size (`/block`) | done |
 | 36 | Handoffs (AT1a, API 37): a document a new chat can go on from, written from a chat's whole transcript by the loaded model between runs, a model call a step (`side_work`, before the watchers and News); a long chat in parts (notes, then the last part verbatim), the machine check after writing and, `thorough`, one fix round; stored as a project file or a note in the Notes folder "Átadók"; the project's decision and open-item numbers (`/api/v1/handoffs`, `handoffs.updated`); migration 0025 | done |
 | 37 | Handoffs go on (AT1b-2, API 38): a new chat starts from a handoff (`chat.send`'s `handoff_id`, `conversation.handoff_id`, `continued_in`) with the handoff's text in its pinned block (in a project before the memory, else a block of its own); a chat with a previous handoff gets a `consolidated` one that replaces it - kept numbers, "10. Lezárt", no open item lost (`open_lost` → put back, `restored`), the replaced one's project file `superseded` (out of the chats' file index); migration 0026 | done |
+| 38 | Handoffs and the memory (AT1c, API 39): a project chat's handoff proposes for the project's memory - the user's decisions, the open items, the next steps, the user's requests, and the closing of an open entry a consolidated one closed (`proposals`; `handoff_in.memory`); a push when one ends (`handoff`); what a handoff would be before asking - mode, size, recommended writers, about how long (`GET /conversations/{id}/handoff/plan`, `DELVE_HANDOFF_AVOID`); the prompts for a client that writes one itself (`GET /handoff/template`); prompt v2.3 | done |
 
 ## Development
 
@@ -228,7 +229,9 @@ the desktop agent's instead.
 | `GET` | `/api/v1/projects/{id}/files/{fid}/text?offset=&limit=` | `{text, offset, chars, more}`: the extracted text; 409 `no_text` unless `text_state` is `ok` |
 | `PATCH` | `/api/v1/projects/{id}/files/{fid}` | `{name?, cloud?, always?, summary?, link_path?}` → `project_file`; 409 `too_large_for_always` (over 8000 characters), `no_text` |
 | `DELETE` | `/api/v1/projects/{id}/files/{fid}` | 204 |
-| `POST` | `/api/v1/conversations/{id}/handoff` | API 37: `handoff_in` `{depth?, mode?, language?}` (all optional: `depth` `brief` \| `detailed` \| `thorough`, default `detailed`; `mode` `new` \| `consolidated` (API 38; default: `consolidated` when the chat has a previous handoff, else `new`); `language` default `Hungarian`) → 202 `handoff` (`queued`); 404 `not_found`, 409 `handoff_running` (one of the chat is being written), `empty_chat`, `no_previous` (a consolidated one with nothing to replace); see "Handoffs" |
+| `POST` | `/api/v1/conversations/{id}/handoff` | API 37: `handoff_in` `{depth?, mode?, language?, memory?}` (all optional; `memory` (API 39) `false`: no proposals for the project's memory; `depth` `brief` \| `detailed` \| `thorough`, default `detailed`; `mode` `new` \| `consolidated` (API 38; default: `consolidated` when the chat has a previous handoff, else `new`); `language` default `Hungarian`) → 202 `handoff` (`queued`); 404 `not_found`, 409 `handoff_running` (one of the chat is being written), `empty_chat`, `no_previous` (a consolidated one with nothing to replace); see "Handoffs" |
+| `GET` | `/api/v1/conversations/{id}/handoff/plan?depth=` | API 39: `handoff_plan` `{conversation_id, project_id, depth, mode, previous_id, running, tokens, loaded, suggest, writers}` - what a handoff of the chat would be now; `writers`: per preset `{preset, model, active, usable, recommended, ctx, parts, est_s, est_max_s, measured}`; 404 `not_found`, 409 `empty_chat`; see "Handoffs" |
+| `GET` | `/api/v1/handoff/template?depth=&mode=&language=&project=&decision_from=&open_from=` | API 39: `handoff_template` `{version, depth, mode, language, system, user, map, fix, sections, max_tokens, map_max_tokens, part_tokens, chars_per_token, restored_mark}` - the prompts for a client that writes a handoff itself |
 | `GET` | `/api/v1/handoffs?conversation_id=&project_id=&limit=` | `handoffs` `{data: [handoff], updated_at}`, the newest first |
 | `GET` | `/api/v1/handoffs/{id}` | `handoff_detail` `{handoff, text, facts, issues, times}`: `text` the model's Markdown (`null` until done), `facts` the machine facts, `issues` what the check found, `times` one per model call; 404 `not_found` |
 | `POST` | `/api/v1/handoffs/{id}/cancel` | → `handoff` (`cancelled`, after the model call in flight); 409 `not_open` |
@@ -715,6 +718,7 @@ needs outbound HTTPS for this (delve-infra drop-in `delve-backend.service.d/fcm.
 | `terminal` | `id, exit_code, duration_s`, `command` (≤ 120; empty when typed with a leading space or `command_in_push` is off), `session, window` (tmux; empty outside it), `terminal, tty, cwd`, `note` (the command's last progress note), `ended_at` | a command in one of the operator's terminals ended after at least `notify_after_s` seconds (see "Running commands"; API 25), to devices with `notify.terminal` (on by default) **that have an FCM token** - never on a socket; high priority, no collapse key, TTL 2 h |
 | `alert` | `id, rule, key, severity` (`warn`/`alert`), `change` (`fired`/`escalated`), `target` (`machine`/`system`/`timeline`/`settings`), `title` (≤ 160), `subtitle` (≤ 240), `started_at` | an alert fired, or a warning became an alert (see "Alerts"; API 28), to devices with `notify.alerts` (on by default) - `push_failing` not to the device it is about; high priority, collapse key `alert:<id>`, TTL 24 h |
 | `alert_resolved` | `id, status` (`resolved`/`acked`) | a pushed alert is over, or was acknowledged on some device: the app removes its notification |
+| `handoff` | `handoff_id, conversation_id, project_id` ("" without one), `title` (the chat's), `status` (`done`/`failed`), `findings` (the check's count), `proposals` (waiting for the memory), `error` (≤ 120 chars, a failed one's) | API 39: a handoff is written or failed; goes with the `run_done` setting; high priority |
 | `run_done` | `conversation_id, run_id, title, status` (`completed`/`failed`), `preview` (≤ 120 chars) | for runs of at least `PUSH_RUN_DONE_MIN_S` (20 s; scheduled runs always; a shorter one is logged as `run_done not pushed: short run`); the app shows nothing while it is in the foreground; high priority |
 
 Every kind goes with high priority: a normal-priority message waits while the phone
@@ -1265,6 +1269,34 @@ marked "(az előző átadóból, gépi átvétel)" (`restored`: how many; the fi
 in the project and in `index.md`, but the chats' file index no longer lists it (`PATCH`
 the file with `superseded: false` to bring it back). Its note in Notes stays as it is.
 `mode: new` writes a handoff from the chat alone.
+
+**The memory (API 39).** Done, a project chat's handoff proposes for the project's memory
+(source `handoff`; accepted at once where the project's `auto_accept_handoffs` is on):
+the items of section 3 marked "döntés (felhasználó)" as `decision` - the assistant's
+proposals are not taken -, the items of 5 as `open` (with their `N…`), of 6 as `todo`, of
+8 as `preference`. A consolidated handoff proposes only what the one it replaced did not
+have, and for an `N…` item under "10. Lezárt" the closing of the memory's accepted open
+entry that starts with that `N…`. A text the memory already has in any state is skipped
+(a rejected proposal does not come back), as is what is over 24 a handoff or over the
+project's 50 waiting proposals (`proposals`: `proposed`, `accepted`, `skipped`).
+`memory: false` in the request turns this off for that handoff. Its end - done or failed
+- is pushed (`handoff`).
+
+**Before asking.** `GET /conversations/{id}/handoff/plan` tells what a handoff would be
+now: the `mode` a request without one would get and what it would replace
+(`previous_id`), an open one of the chat (`running`), the transcript's `tokens`, and per
+preset (`writers`) whether it is a recommended writer - `DELVE_HANDOFF_AVOID`, parts of
+preset names, default `ornith,deepseek` -, in how many `parts` it would read the chat and
+about how long it would take: `est_s`, and `est_max_s` with `thorough`'s fix round. The
+time comes from the steps that preset's past handoffs took (`measured`), else from a
+default speed (600 prompt tokens a second; Strata and Ornith 1500, DeepSeek 140; a
+written token counted as 20 read ones). `suggest` names the fastest recommended preset
+when the loaded one is not recommended; switching is the app's (the model switch).
+
+**Elsewhere.** A General chat's handoff is written on the phone by the chat's own model:
+`GET /handoff/template` gives the same prompts - the `system` prompt for the chosen
+depth, mode and numbering, the `user` message's layout, the notes prompt of a long
+chat's parts (`map`, with `{i}` and `{n}`) and the `fix` prompt.
 
 ### News
 

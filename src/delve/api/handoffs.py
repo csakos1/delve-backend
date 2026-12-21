@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from delve.api.rest import Device
 from delve.handoffs import HandoffError, HandoffService
+from delve.handoffs import text as tx
 
 router = APIRouter(prefix="/api/v1")
 
@@ -36,6 +37,7 @@ class HandoffNew(BaseModel):
     depth: Depth = "detailed"
     mode: Mode | None = None
     language: Annotated[str, Field(min_length=1, max_length=40)] = "Hungarian"
+    memory: bool = True
 
 
 @router.post("/conversations/{conversation_id}/handoff", status_code=202)
@@ -51,10 +53,42 @@ async def request_handoff(
     try:
         return await _service(request).request(
             conversation_id, depth=body.depth, mode=body.mode, language=body.language,
-            by=device.name,
+            memory=body.memory, by=device.name,
         )  # fmt: skip
     except HandoffError as exc:
         raise _refused(exc) from exc
+
+
+@router.get("/conversations/{conversation_id}/handoff/plan")
+async def handoff_plan(
+    request: Request, _device: Device, conversation_id: str, depth: Depth = "detailed"
+) -> Any:
+    """`handoff_plan`: what a handoff of the chat would be now - its mode, what it would
+    replace, the chat's size, and per preset whether it is a recommended writer, in how
+    many parts it would read the chat and about how long it would take. 404 `not_found`,
+    409 `empty_chat`."""
+    try:
+        return await _service(request).plan(conversation_id, depth=depth)
+    except HandoffError as exc:
+        raise _refused(exc) from exc
+
+
+@router.get("/handoff/template")
+async def handoff_template(
+    _device: Device,
+    depth: Depth = "detailed",
+    mode: Mode = "new",
+    language: Annotated[str, Query(min_length=1, max_length=40)] = "Hungarian",
+    project: bool = False,
+    decision_from: Annotated[int | None, Query(ge=1)] = None,
+    open_from: Annotated[int | None, Query(ge=1)] = None,
+) -> Any:
+    """`handoff_template`: the prompts for a client that writes a handoff itself (a
+    General chat's, on the phone)."""
+    return tx.template(
+        depth, language, mode=mode, with_project=project, decision_from=decision_from,
+        open_from=open_from,
+    )  # fmt: skip
 
 
 @router.get("/handoffs")

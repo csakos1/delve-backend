@@ -71,6 +71,7 @@ FOLDER_KEY = "handoffs.notes_folder"
 FOLDER_ID = uuid.UUID("00000000-0000-0000-0000-000000000002")
 FOLDER_NAME = "Átadók"
 BY = "handoff"
+PLAN_HISTORY = 30  # finished handoffs whose times tell a preset's speed
 OPEN = ("queued", "running")
 LANGUAGE_MAX = 40
 
@@ -104,6 +105,7 @@ def handoff_out(h: Handoff) -> dict[str, Any]:
         "fixed": work.get("fixed"),
         "redacted": work.get("redacted", 0),
         "restored": work.get("restored", 0),
+        "proposals": work.get("proposals"),
         "file_id": str(h.file_id) if h.file_id else None,
         "note_id": str(h.note_id) if h.note_id else None,
         "previous_id": str(h.previous_id) if h.previous_id else None,
@@ -160,6 +162,9 @@ class HandoffService:
         context: int | None = None,
         call_timeout_s: float = 1800.0,
         wake: Callable[[], None] | None = None,
+        notify: Callable[[uuid.UUID], None] | None = None,  # the push when one ends
+        presets: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
+        avoid: Sequence[str] = (),  # preset names (parts of them) not to write with
         clock: Callable[[], datetime] | None = None,
         mono: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -168,6 +173,9 @@ class HandoffService:
         self._llama = llama
         self._notes = notes
         self._projects = projects
+        self._notify = notify
+        self._presets = presets
+        self._avoid = tuple(a.strip().casefold() for a in avoid if a.strip())
         self._active_model = active_model
         self._context = context
         self._call_timeout_s = call_timeout_s
@@ -203,9 +211,11 @@ class HandoffService:
         depth: str = "detailed",
         mode: str | None = None,
         language: str = "Hungarian",
+        memory: bool = True,
         by: str,
     ) -> dict[str, Any]:
-        """`mode` None: `consolidated` when the chat has a previous handoff, else `new`."""
+        """`mode` None: `consolidated` when the chat has a previous handoff, else `new`.
+        `memory` False: a project chat's handoff proposes nothing for the memory."""
         if depth not in tx.DEPTHS:
             raise HandoffError("invalid_depth", f"depth: one of {', '.join(tx.DEPTHS)}")
         if mode is not None and mode not in tx.MODES:
@@ -251,7 +261,8 @@ class HandoffService:
                 id=uuid.uuid4(), conversation_id=conversation_id, project_id=conv.project_id,
                 status="queued", depth=depth, mode=mode, language=language,
                 upto_message_id=int(upto), step=0, steps=0, failures=0, created_by=by,
-                created_at=now, updated_at=now, work={"wait_runs": wait_runs},
+                created_at=now, updated_at=now,
+                work={"wait_runs": wait_runs, **({} if memory else {"memory": False})},
                 previous_id=previous.id if mode == "consolidated" and previous else None,
             )  # fmt: skip
             s.add(h)
@@ -262,6 +273,101 @@ class HandoffService:
         if self._wake is not None:
             self._wake()
         return out
+
+    # --- before asking: the plan (AT1c) ----------------------------------------------------
+
+    async def plan(self, conversation_id: str, *, depth: str = "detailed") -> dict[str, Any]:
+        """What a handoff of the chat would be now, for the sheet that asks for it: the
+        mode it would get and what it would replace, the transcript's size, and per
+        preset whether it is a recommended writer (decisions 2750, 2778), in how many
+        parts it would read the chat and about how long it would take - from the
+        handoffs that preset wrote before, else from a default speed (`measured`)."""
+        if depth not in tx.DEPTHS:
+            raise HandoffError("invalid_depth", f"depth: one of {', '.join(tx.DEPTHS)}")
+        async with self._sm() as s:
+            conv = await s.get(Conversation, conversation_id)
+            if conv is None:
+                raise HandoffError("not_found", f"conversation {conversation_id} not found", 404)
+            upto = await s.scalar(
+                select(func.max(Message.id)).where(Message.conversation_id == conversation_id)
+            )
+            if upto is None:
+                raise HandoffError("empty_chat", "the chat has no messages", 409)
+            running = await s.scalar(
+                select(Handoff.id).where(
+                    Handoff.conversation_id == conversation_id, Handoff.status.in_(OPEN)
+                )
+            )
+            previous = await self._previous(s, conv)
+            probe = Handoff(
+                id=uuid.uuid4(), conversation_id=conversation_id, project_id=conv.project_id,
+                mode="consolidated" if previous else "new", upto_message_id=int(upto), work={},
+                previous_id=previous.id if previous else None,
+            )  # fmt: skip
+            src = await self._source(s, probe)
+            past = list(
+                (
+                    await s.execute(
+                        select(Handoff.times)
+                        .where(Handoff.status == "done", Handoff.times.is_not(None))
+                        .order_by(Handoff.finished_at.desc())
+                        .limit(PLAN_HISTORY)
+                    )
+                ).scalars()
+            )
+        loaded = await self._preset()
+        listing = None
+        if self._presets is not None:
+            try:
+                listing = await self._presets()
+            except Exception:
+                log.exception("presets not readable for the handoff plan")
+        models = [m for m in (listing or {}).get("models") or [] if isinstance(m, dict)]
+        if not models and self._llama is not None:  # no listing: what is loaded, as it is
+            models = [{"name": loaded or "", "model": loaded, "usable": True,
+                       "ctx": await self._ctx()}]  # fmt: skip
+        rates = tx.writer_rates(t for times in past for t in times or [])
+        size = len(src.transcript) + len(src.previous or "")
+        writers: list[dict[str, Any]] = []
+        for m in models:
+            name = str(m.get("name") or "")
+            raw_ctx = m.get("ctx")
+            ctx: int = raw_ctx if isinstance(raw_ctx, int) and raw_ctx > 0 else DEFAULT_CTX
+            parts = 1
+            if tx.needs_parts(src.transcript + (src.previous or ""), ctx):
+                parts = max(1, len(tx.chunks_of(src.blocks, tx.part_chars(ctx))))
+            est, est_max = tx.estimate_s(
+                int(size / tx.CHARS_PER_TOKEN), parts, depth, rates.get(name) or tx.speed_of(name)
+            )
+            writers.append({
+                "preset": name,
+                "model": m.get("model") or name,
+                "active": name == loaded if loaded else bool(m.get("active")),
+                "usable": m.get("usable") is not False,
+                "recommended": not any(a in name.casefold() for a in self._avoid),
+                "ctx": ctx,
+                "parts": parts,
+                "est_s": est,
+                "est_max_s": est_max,
+                "measured": name in rates,
+            })  # fmt: skip
+        active = next((w for w in writers if w["active"]), None)
+        suggest = None
+        if active is not None and not active["recommended"]:  # 2750: offer a better writer
+            good = [w for w in writers if w["recommended"] and w["usable"]]
+            suggest = min(good, key=lambda w: int(w["est_s"]))["preset"] if good else None
+        return {
+            "conversation_id": conversation_id,
+            "project_id": str(conv.project_id) if conv.project_id else None,
+            "depth": depth,
+            "mode": probe.mode,
+            "previous_id": str(previous.id) if previous else None,
+            "running": str(running) if running else None,
+            "tokens": tx.tokens_of(src.transcript),
+            "loaded": loaded,
+            "suggest": suggest,
+            "writers": writers,
+        }
 
     @staticmethod
     async def _previous(s: AsyncSession, conv: Conversation) -> Handoff | None:
@@ -370,6 +476,8 @@ class HandoffService:
             await s.commit()
         log.warning("handoff step failed", extra={"error": error[:200]})
         self._changed(h)
+        if h.status == "failed" and self._notify is not None:
+            self._notify(h.id)
 
     async def _fail(self, hid: uuid.UUID, error: str) -> None:
         async with self._sm() as s:
@@ -381,6 +489,8 @@ class HandoffService:
             await s.commit()
         log.warning("handoff failed", extra={"error": error[:200]})
         self._changed(h)
+        if self._notify is not None:
+            self._notify(h.id)
 
     async def _source(self, s: AsyncSession, h: Handoff) -> _Source:
         conv = await s.get(Conversation, h.conversation_id)
@@ -681,9 +791,37 @@ class HandoffService:
                    "restored": len(restored),
                    "stored": "project" if file_id else ("notes" if note_id else "none")},
         )  # fmt: skip
+        if src.project is not None and work.get("memory", True):
+            row = await self._propose(row, src, text) or row
         self._changed(row)
+        if self._notify is not None:
+            self._notify(row.id)
         if src.previous and row.previous_id is not None:
             await self._step_back(row.previous_id)
+
+    async def _propose(self, h: Handoff, src: _Source, text: str) -> Handoff | None:
+        """The handoff's proposals for its project's memory (2767); the handoff is done
+        whatever becomes of them."""
+        if self._projects is None or src.project is None:
+            return None
+        items = tx.memory_items(text, src.previous)
+        over = max(0, len(items) - tx.PROPOSE_MAX)
+        try:
+            got = await self._projects.propose_from_handoff(
+                src.project.id, items[: tx.PROPOSE_MAX], conversation_id=h.conversation_id, by=BY
+            )
+        except Exception:
+            log.exception("handoff's memory proposals failed")
+            return None
+        got = {**got, "skipped": got["skipped"] + over}
+        async with self._sm() as s:
+            row = await s.get(Handoff, h.id, with_for_update=True)
+            if row is None:
+                return None
+            row.work = {**(row.work or {}), "proposals": got}
+            await s.commit()
+        log.info("handoff proposed for the memory", extra=got)
+        return row
 
     @staticmethod
     def _meta(h: Handoff, when: datetime) -> str:
