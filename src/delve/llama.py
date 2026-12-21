@@ -240,6 +240,26 @@ class LlamaClient:
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise LlamaUnavailable(f"/slots: unexpected body ({type(exc).__name__})") from exc
 
+    async def busy(self) -> bool:
+        """Whether slot 0 works on a request now - all that those who only wait for their
+        turn need (a handoff, News). Unlike `slot` it also reads a llama-server whose
+        `/slots` is the short form (`id`, `n_ctx`, `is_processing` - no task id, no token
+        counts) beside Prometheus `/metrics`: such a slot is no Strata one, and `slot` has
+        nothing to measure the context from."""
+        r = await self._get("/slots")
+        try:
+            raw = r.json()[0]
+            if not isinstance(raw, dict):
+                raise TypeError("slot")
+            if "id_task" not in raw:
+                try:
+                    return strata_slot(raw, await self._metrics_json()).processing
+                except (ValueError, KeyError, TypeError):
+                    pass  # not Strata's metrics: the short form
+            return bool(raw["is_processing"])
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise LlamaUnavailable(f"/slots: unexpected body ({type(exc).__name__})") from exc
+
     async def _metrics_json(self) -> dict[str, Any]:
         data = (await self._get("/metrics")).json()
         if not isinstance(data, dict):

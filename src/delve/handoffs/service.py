@@ -341,10 +341,11 @@ class HandoffService:
         if hid is None:
             return False
         try:
-            if (await self._llama.slot()).processing:
+            if await self._llama.busy():
                 return False  # somebody talks to llama directly (a coding session)
-        except LlamaUnavailable:
+        except LlamaUnavailable as exc:  # down, loading or switching: it waits, and says so
             self._retry_at = self._mono() + BACKOFF_S
+            log.warning("handoff waits: llama not readable", extra={"error": str(exc)[:200]})
             return False
         try:
             await self._step(hid)

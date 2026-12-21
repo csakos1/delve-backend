@@ -1212,7 +1212,7 @@ class NewsService:
         directly, and its one slot's prompt cache would be pushed out by a News request."""
         assert self._llama is not None  # noqa: S101
         try:
-            busy = (await self._llama.slot()).processing
+            busy = await self._llama.busy()
             m = await self._llama.metrics()
         except LlamaUnavailable:
             self._retry_at = self._mono() + FAIL_BACKOFF_S

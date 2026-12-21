@@ -34,7 +34,7 @@ from delve.db.models import (
 from delve.events import EventHub
 from delve.handoffs import FOLDER_ID, HandoffError, HandoffService
 from delve.handoffs import text as tx
-from delve.llama import LlamaClient
+from delve.llama import LlamaClient, LlamaUnavailable
 from delve.notes import NotesService
 from delve.projects import ProjectService
 
@@ -287,7 +287,10 @@ async def hs(
         wake=lambda: woke.append(1), clock=lambda: NOW, mono=mono,
     )  # fmt: skip
     try:
-        yield {"svc": svc, "projects": projects, "notes": notes, "mono": mono, "woke": woke}
+        yield {
+            "svc": svc, "projects": projects, "notes": notes, "mono": mono, "woke": woke,
+            "llama": llama,
+        }  # fmt: skip
     finally:
         await projects.close()
         await llama.aclose()
@@ -884,3 +887,27 @@ async def test_a_new_chat_goes_on_from_a_handoff(
     # the chat's first handoff replaces the one it started from
     out = await svc.request(conv, by="pixel")
     assert out["mode"] == "consolidated" and out["previous_id"] == in_project
+
+
+@pg
+async def test_a_llama_with_the_short_slots_form_does_not_hold_a_handoff(
+    db: async_sessionmaker[AsyncSession], hs: dict[str, Any], fl: FakeLlama
+) -> None:
+    """A llama-server whose `/slots` has no task id and no token counts, beside Prometheus
+    `/metrics` (the 192K speculative build): `slot` cannot read it, `busy` can."""
+    svc: HandoffService = hs["svc"]
+    llama: LlamaClient = hs["llama"]
+    fl.slot = {"id": 0, "n_ctx": 196608, "speculative": True, "is_processing": True}
+    with pytest.raises(LlamaUnavailable):
+        await llama.slot()
+    assert await llama.busy() is True
+    await _seed(db)
+    hid = (await svc.request("c_1", by="pixel"))["id"]
+    assert await svc.work() is False and (await _row(db, hid)).status == "queued"
+    fl.slot = {**fl.slot, "is_processing": False}
+    assert await llama.busy() is False
+    await _drain(svc)
+    assert (await _row(db, hid)).status == "done"
+    fl.slot = {"id": 0}  # nothing to tell from
+    with pytest.raises(LlamaUnavailable):
+        await llama.busy()
