@@ -258,6 +258,15 @@ async def _chat_send(data: dict[str, Any], mgr: RunManager) -> dict[str, Any]:
             project_id = None
         if project_id is None:
             raise ProtocolError("invalid_request", "project_id must be a UUID")
+    handoff_id: uuid.UUID | None = None
+    raw_handoff = data.get("handoff_id")
+    if raw_handoff is not None:
+        try:
+            handoff_id = uuid.UUID(raw_handoff) if isinstance(raw_handoff, str) else None
+        except ValueError:
+            handoff_id = None
+        if handoff_id is None:
+            raise ProtocolError("invalid_request", "handoff_id must be a UUID")
     result = await mgr.submit(
         text=text,
         client_msg_id=client_msg_id,
@@ -266,6 +275,7 @@ async def _chat_send(data: dict[str, Any], mgr: RunManager) -> dict[str, Any]:
         attachment_ids=attachment_ids,
         context=context,
         project_id=project_id,
+        handoff_id=handoff_id,
     )
     return {
         "conversation_id": result.conversation["id"],

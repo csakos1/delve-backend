@@ -58,6 +58,7 @@ fixtures) lives in [`delve-infra`](https://github.com/csakos1/delve-infra).
 | 34 | Projects (PR1a-1, API 36): projects - chats that belong together, with a shared memory, shared files and an instruction (`/api/v1/projects`, `projects.updated`); the memory's entries numbered per project, proposed → accepted \| rejected, accepted → closed, a proposal that closes an entry; files uploaded or linked (the app keeps a link's copy fresh), 20 MB each, 1 GB a project, their text read from text files, PDF (`pdftotext`) and DOCX; a chat in one project or none (`project_id` on the conversation, `chat.send`, `PATCH`, the list filter); deleting a project leaves its chats without one; `runs.preset`; migration 0024 | done |
 | 35 | Projects (PR1a-2, API 36): what a project's chat is told - the project's block pinned at its first run after the personal profile (from the stable to the changing, the memory last within ~3K tokens), the changes since then before a later run's input (`runs.project_delta`); the mirror the agent reads (`/var/lib/delve-projects`: `index.json`, each project's `project.json`, `index.md`, `memory.md`, its chats' text); the agent's proposals from `projects.jsonl`; search in a project's memory, files and chats; what a General chat may send (`/context`, only the Cloud-marked parts); the block's size (`/block`) | done |
 | 36 | Handoffs (AT1a, API 37): a document a new chat can go on from, written from a chat's whole transcript by the loaded model between runs, a model call a step (`side_work`, before the watchers and News); a long chat in parts (notes, then the last part verbatim), the machine check after writing and, `thorough`, one fix round; stored as a project file or a note in the Notes folder "Átadók"; the project's decision and open-item numbers (`/api/v1/handoffs`, `handoffs.updated`); migration 0025 | done |
+| 37 | Handoffs go on (AT1b-2, API 38): a new chat starts from a handoff (`chat.send`'s `handoff_id`, `conversation.handoff_id`, `continued_in`) with the handoff's text in its pinned block (in a project before the memory, else a block of its own); a chat with a previous handoff gets a `consolidated` one that replaces it - kept numbers, "10. Lezárt", no open item lost (`open_lost` → put back, `restored`), the replaced one's project file `superseded` (out of the chats' file index); migration 0026 | done |
 
 ## Development
 
@@ -227,7 +228,7 @@ the desktop agent's instead.
 | `GET` | `/api/v1/projects/{id}/files/{fid}/text?offset=&limit=` | `{text, offset, chars, more}`: the extracted text; 409 `no_text` unless `text_state` is `ok` |
 | `PATCH` | `/api/v1/projects/{id}/files/{fid}` | `{name?, cloud?, always?, summary?, link_path?}` → `project_file`; 409 `too_large_for_always` (over 8000 characters), `no_text` |
 | `DELETE` | `/api/v1/projects/{id}/files/{fid}` | 204 |
-| `POST` | `/api/v1/conversations/{id}/handoff` | API 37: `handoff_in` `{depth?, mode?, language?}` (all optional: `depth` `brief` \| `detailed` \| `thorough`, default `detailed`; `mode` `new`; `language` default `Hungarian`) → 202 `handoff` (`queued`); 404 `not_found`, 409 `handoff_running` (one of the chat is being written), `empty_chat`; see "Handoffs" |
+| `POST` | `/api/v1/conversations/{id}/handoff` | API 37: `handoff_in` `{depth?, mode?, language?}` (all optional: `depth` `brief` \| `detailed` \| `thorough`, default `detailed`; `mode` `new` \| `consolidated` (API 38; default: `consolidated` when the chat has a previous handoff, else `new`); `language` default `Hungarian`) → 202 `handoff` (`queued`); 404 `not_found`, 409 `handoff_running` (one of the chat is being written), `empty_chat`, `no_previous` (a consolidated one with nothing to replace); see "Handoffs" |
 | `GET` | `/api/v1/handoffs?conversation_id=&project_id=&limit=` | `handoffs` `{data: [handoff], updated_at}`, the newest first |
 | `GET` | `/api/v1/handoffs/{id}` | `handoff_detail` `{handoff, text, facts, issues, times}`: `text` the model's Markdown (`null` until done), `facts` the machine facts, `issues` what the check found, `times` one per model call; 404 `not_found` |
 | `POST` | `/api/v1/handoffs/{id}/cancel` | → `handoff` (`cancelled`, after the model call in flight); 409 `not_open` |
@@ -263,7 +264,7 @@ from the last thinking run (whether Hermes used the thinking provider), or `null
 
 | Client frame | Reply |
 |---|---|
-| `chat.send {text, client_msg_id, conversation_id?, thinking?, attachment_ids?, context?, project_id?}` | `ack {conversation_id, message_id, run_id, replayed}`; with attachments or a `context` `text` may be empty; `project_id` (API 36) puts a new chat into that project (an existing one keeps its own) |
+| `chat.send {text, client_msg_id, conversation_id?, thinking?, attachment_ids?, context?, project_id?, handoff_id?}` | `ack {conversation_id, message_id, run_id, replayed}`; with attachments or a `context` `text` may be empty; `project_id` (API 36) puts a new chat into that project (an existing one keeps its own); `handoff_id` (API 38) starts a new chat from that finished handoff (`not_found`; `invalid_request` with a `conversation_id` or for a handoff not written yet) - see "Handoffs" |
 | `conversation.set {conversation_id, thinking?, archived?}` | `ack {conversation}` |
 | `run.stop {run_id}` (queue id or Hermes id) | `ack {status}` |
 | `approval.respond {request_id, choice}` | `ack {approval}` |
@@ -1133,6 +1134,7 @@ superseded, an open item done - with a note, and can be reopened. A proposal wit
 machine, `link_path`), `available` (a copy is there), `mime`, `size_bytes`, `sha256`,
 `text_state` (`none`, `pending`, `ok`, `failed`, `unsupported`), `text_chars`, `summary`,
 `cloud`, `always` (its text goes into every chat; text files of at most 8000 characters),
+`superseded` (API 38: a handoff a newer one replaced - not in the chats' file index),
 `snapshot_at` (a link's copy), `by`, `created_at`, `updated_at`. A file is at most 20 MB,
 a project's files 1 GB. They live in the project's directory under `DELVE_PROJECTS_DIR`
 (`/var/lib/delve-projects`, 2750 `delve:agent` from delve-infra D-74) -
@@ -1240,6 +1242,29 @@ A model call that fails backs off 30 s; the third failure in a row fails it (`er
 `DELVE_HANDOFF_CALL_TIMEOUT_S` (1800) bounds one call. Nothing of it goes into the chat's
 Hermes session or its messages. Its big prompt pushes the chat out of the slot's cache: a
 chat continued after its handoff reads its history once cold.
+
+**Going on (API 38).** `chat.send` with `handoff_id` starts a new chat from a finished
+handoff (`conversation.handoff_id`; the handoff's `continued_in` is the newest chat that
+did). The handoff's text - without the machine facts, at most 19 200 characters - is a part
+of the head pinned at the chat's first run: in a project inside the project's block, after
+the bound places and before the memory; without a project as a block of its own after the
+personal profile. So it is read once and comes from the cache afterwards; the message the
+user sends is the handoff's "Indító üzenet", edited or not. A chat started in another
+project than the handoff's gets the document among that project's files too.
+
+**One handoff, kept current.** A chat's *previous* handoff is the newest finished one
+written from it, or else the one it started from. With one, a request without `mode`
+writes a `consolidated` handoff that replaces it (`previous_id`): the model gets it as
+`<previous_handoff>`, an item it keeps keeps its number and new ones go on after the
+highest (and after the project's counters), and a tenth section, "10. Lezárt", lists what
+was closed and why. Nothing is lost: the check wants every open item (`N…` in section 5)
+of the previous handoff under 5 or 10 (`open_lost`; `thorough`'s fix round is asked to put
+it back), and what is still in neither is put back at the end of section 5 as it stood,
+marked "(az előző átadóból, gépi átvétel)" (`restored`: how many; the finding is then
+`open_restored`). The previous handoff's project file steps back (`superseded`): it stays
+in the project and in `index.md`, but the chats' file index no longer lists it (`PATCH`
+the file with `superseded: false` to bring it back). Its note in Notes stays as it is.
+`mode: new` writes a handoff from the chat alone.
 
 ### News
 

@@ -815,6 +815,10 @@ class ProjectService:
                 row.name = display_name(str(changes["name"] or ""), fallback=row.name)
             if "cloud" in changes:
                 row.cloud = bool(changes["cloud"])
+            if "superseded" in changes:  # a handoff a newer one replaced (AT1b-2)
+                row.superseded = bool(changes["superseded"])
+                if row.superseded:
+                    row.always = False
             if "summary" in changes:
                 value = changes["summary"]
                 row.summary = clean_line(value, SUMMARY_MAX) or None if value else None
@@ -903,7 +907,7 @@ class ProjectService:
                     out[str(f.id)] = text
         return out
 
-    async def _block(self, project_id: uuid.UUID) -> Any:
+    async def _block(self, project_id: uuid.UUID, handoff: str | None = None) -> Any:
         parts = await self._parts(project_id)
         if parts is None:
             return None
@@ -912,13 +916,16 @@ class ProjectService:
             project, rows, files,
             directory=str(self.store.project_dir(project_id)),
             always_texts=await self._texts(project_id, files), notes_folder=folder,
-            now=self._now(),
+            now=self._now(), handoff=handoff,
         )  # fmt: skip
 
-    async def pin(self, project_id: uuid.UUID) -> tuple[str, dict[str, Any]]:
+    async def pin(
+        self, project_id: uuid.UUID, handoff: str | None = None
+    ) -> tuple[str, dict[str, Any]]:
         """The block a chat of the project starts with, and what it tells (its `seen`);
-        ("", {}) for a project that is gone."""
-        block = await self._block(project_id)
+        ("", {}) for a project that is gone. `handoff`: the handoff the chat goes on from
+        (its place: before the memory - decision 2744)."""
+        block = await self._block(project_id, handoff)
         if block is None:
             return "", {}
         return str(block.text), dict(block.seen)

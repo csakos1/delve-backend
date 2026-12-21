@@ -4,7 +4,8 @@
 then the project's block, then the run's own lines (attachments). The block goes from what
 changes least to what changes most (decision 2744; llama-server reuses the common prefix):
 the head and the directory, the instruction, the file index (and the text of the files
-marked `always`), the bound places, and the memory last - open items, to-dos, decisions,
+marked `always`), the bound places, the handoff the chat started from (AT1b-2), and the
+memory last - open items, to-dos, decisions,
 preferences, facts, the newest first within each kind, up to MEMORY_BUDGET_CHARS; the rest
 is in `memory.md` (decision 2756). A chat keeps the block its first run got
 (`conversations.project_block`), as it keeps the profile.
@@ -131,9 +132,14 @@ def build_block(
     always_texts: dict[str, str] | None = None,
     notes_folder: str | None = None,
     now: datetime | None = None,
+    handoff: str | None = None,
 ) -> Block:
-    """The project's block as a new agent chat gets it."""
+    """The project's block as a new agent chat gets it. `handoff`: the handoff the chat
+    goes on from, as `delve.handoffs.text.start_block` wrote it. A handoff's file that a
+    newer one replaced (`superseded`) is not in the index - it is still in the directory."""
     texts = always_texts or {}
+    listed = [f for f in files if not f.superseded]
+    older = len(files) - len(listed)
     out = [
         f"## Project: {project.name} (this chat belongs to the user's project)",
     ]
@@ -146,9 +152,9 @@ def build_block(
     )
     if project.instructions:
         out += ["", "### Project instructions (from the user)", project.instructions]
-    if files:
+    if listed:
         out += ["", "### Project files"]
-        for f in files:
+        for f in listed:
             parts = [f"- {f.name}"]
             if f.source == "link":
                 when = f"copy of {_local(f.snapshot_at)}" if f.disk_name else "no copy yet"
@@ -162,8 +168,10 @@ def build_block(
                 parts.append(f"- {f.summary}")
             out.append(" ".join(parts))
         out.append('(Only the files marked "always" below are in this text; read the others.)')
+        if older:
+            out.append(f"(+{older} older handoffs that newer ones replaced: see index.md)")
     used = 0
-    for f in files:
+    for f in listed:
         text = texts.get(str(f.id))
         if not f.always or text is None or used + len(text) > ALWAYS_TOTAL_CHARS:
             continue
@@ -182,6 +190,8 @@ def build_block(
         )
     if places:
         out += ["", "### Bound places", *places]
+    if handoff:
+        out += ["", handoff]
     live = live_entries(rows)
     lines, inside, more = memory_section(live)
     stamp = _local(now)

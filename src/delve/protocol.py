@@ -14,7 +14,7 @@ STRICT = False
 
 _CONVERSATION = frozenset(
     {"id", "title", "preview", "created_at", "updated_at", "archived", "thinking", "origin",
-     "last_run_id", "project_id", "context", "totals"}
+     "last_run_id", "project_id", "handoff_id", "context", "totals"}
 )  # fmt: skip
 _APPROVAL = frozenset(
     {"request_id", "run_id", "conversation_id", "command", "description", "pattern_keys",
@@ -128,7 +128,9 @@ CLIENT_FRAMES: Mapping[str, tuple[frozenset[str], frozenset[str]]] = {
     "hello": (frozenset({"device_token"}), frozenset({"last_seq", "epoch"})),
     "chat.send": (
         frozenset({"text", "client_msg_id"}),
-        frozenset({"conversation_id", "thinking", "attachment_ids", "context", "project_id"}),
+        frozenset(
+            {"conversation_id", "thinking", "attachment_ids", "context", "project_id", "handoff_id"}
+        ),
     ),
     "conversation.set": (frozenset({"conversation_id"}), frozenset({"thinking", "archived"})),
     "run.stop": (frozenset({"run_id"}), frozenset()),

@@ -127,6 +127,7 @@ class FilePatch(BaseModel):
     name: Annotated[str, Field(min_length=1, max_length=200)] | None = None
     cloud: StrictBool | None = None
     always: StrictBool | None = None
+    superseded: StrictBool | None = None
     summary: Annotated[str, Field(max_length=SUMMARY_MAX)] | None = None
     link_path: Annotated[str, Field(min_length=1, max_length=PATH_MAX)] | None = None
 

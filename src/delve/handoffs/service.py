@@ -20,6 +20,15 @@ in flight:
 
 A model call that fails backs off for `BACKOFF_S`; the third failure in a row fails the
 handoff. Nothing here goes into the chat's Hermes session or its messages (2774).
+
+**The chain (AT1b-2).** A chat's *previous* handoff is the newest finished one written from
+it, or else the one the chat started from (`conversations.handoff_id`, decision 2789). With
+one, the default mode is `consolidated` (2730): the new handoff replaces it (`previous_id`)
+- its kept items keep their numbers, an open item of it that is under neither 5 nor 10 is
+put back under 5 as it stood (`restored`, decision 2784), and its project file steps back
+(`project_files.superseded`, decision 2785). A new chat goes on from a handoff with
+`chat.send`'s `handoff_id`: `start_block` is what its pinned block gets, `continued` marks
+the handoff and, when the chat is in another project, puts the document there too (2791).
 """
 
 from __future__ import annotations
@@ -94,6 +103,7 @@ def handoff_out(h: Handoff) -> dict[str, Any]:
         if h.check is not None else None,
         "fixed": work.get("fixed"),
         "redacted": work.get("redacted", 0),
+        "restored": work.get("restored", 0),
         "file_id": str(h.file_id) if h.file_id else None,
         "note_id": str(h.note_id) if h.note_id else None,
         "previous_id": str(h.previous_id) if h.previous_id else None,
@@ -134,6 +144,7 @@ class _Source:
     facts: str
     first_user: str
     project: Project | None
+    previous: str | None = None  # the text of the handoff a consolidated one replaces
 
 
 class HandoffService:
@@ -190,13 +201,14 @@ class HandoffService:
         conversation_id: str,
         *,
         depth: str = "detailed",
-        mode: str = "new",
+        mode: str | None = None,
         language: str = "Hungarian",
         by: str,
     ) -> dict[str, Any]:
+        """`mode` None: `consolidated` when the chat has a previous handoff, else `new`."""
         if depth not in tx.DEPTHS:
             raise HandoffError("invalid_depth", f"depth: one of {', '.join(tx.DEPTHS)}")
-        if mode not in tx.MODES:
+        if mode is not None and mode not in tx.MODES:
             raise HandoffError("invalid_mode", f"mode: one of {', '.join(tx.MODES)}")
         language = " ".join(language.split())[:LANGUAGE_MAX] or "Hungarian"
         now = self._now()
@@ -229,11 +241,18 @@ class HandoffService:
                 raise HandoffError(
                     "handoff_running", f"a handoff of this chat is being written: {busy}", 409
                 )
+            previous = await self._previous(s, conv)
+            if mode == "consolidated" and previous is None:
+                raise HandoffError(
+                    "no_previous", "the chat has no handoff a consolidated one could replace", 409
+                )
+            mode = mode or ("consolidated" if previous is not None else "new")
             h = Handoff(
                 id=uuid.uuid4(), conversation_id=conversation_id, project_id=conv.project_id,
                 status="queued", depth=depth, mode=mode, language=language,
                 upto_message_id=int(upto), step=0, steps=0, failures=0, created_by=by,
                 created_at=now, updated_at=now, work={"wait_runs": wait_runs},
+                previous_id=previous.id if mode == "consolidated" and previous else None,
             )  # fmt: skip
             s.add(h)
             await s.commit()
@@ -243,6 +262,24 @@ class HandoffService:
         if self._wake is not None:
             self._wake()
         return out
+
+    @staticmethod
+    async def _previous(s: AsyncSession, conv: Conversation) -> Handoff | None:
+        """The chat's previous handoff: the newest finished one written from it, else the
+        one it started from (decision 2789)."""
+        own = await s.scalar(
+            select(Handoff)
+            .where(Handoff.conversation_id == conv.id, Handoff.status == "done",
+                   Handoff.text.is_not(None))
+            .order_by(Handoff.finished_at.desc(), Handoff.created_at.desc())
+            .limit(1)
+        )  # fmt: skip
+        if own is not None:
+            return own
+        if conv.handoff_id is None:
+            return None
+        start = await s.get(Handoff, conv.handoff_id)
+        return start if start is not None and start.status == "done" and start.text else None
 
     async def cancel(self, handoff_id: uuid.UUID, *, by: str) -> dict[str, Any]:
         async with self._lock, self._sm() as s:
@@ -373,6 +410,10 @@ class HandoffService:
             ).scalars()
         ]
         project = await s.get(Project, h.project_id) if h.project_id else None
+        previous = None
+        if h.mode == "consolidated" and h.previous_id is not None:
+            row = await s.get(Handoff, h.previous_id)
+            previous = row.text if row is not None else None  # deleted since: a new one
         deltas = {r["run_id"]: r["project_delta"] for r in runs if r.get("project_delta")}
         blocks = tx.build_transcript(msgs, deltas)
         facts = tx.build_facts(
@@ -380,7 +421,7 @@ class HandoffService:
         )
         return _Source(
             conv=conv, blocks=blocks, transcript="\n\n".join(blocks), facts=facts,
-            first_user=tx.first_user_text(msgs), project=project,
+            first_user=tx.first_user_text(msgs), project=project, previous=previous,
         )  # fmt: skip
 
     async def _ctx(self) -> int:
@@ -467,7 +508,7 @@ class HandoffService:
         ctx = await self._ctx()
         work: dict[str, Any] = {**(h.work or {}), "stage": "write", "ctx": ctx}
         steps = 1
-        if tx.needs_parts(src.transcript, ctx):
+        if tx.needs_parts(src.transcript + (src.previous or ""), ctx):
             max_chars = tx.part_chars(ctx)
             n = len(tx.chunks_of(src.blocks, max_chars))
             if n > 1:
@@ -478,6 +519,10 @@ class HandoffService:
         decision_from = open_from = None
         if src.project is not None:
             decision_from, open_from = src.project.next_decision_no, src.project.next_open_no
+        if src.previous:  # the new items go on after the kept ones (decision 2792)
+            used_d, used_o = tx.numbers_used(src.previous)
+            decision_from = max(decision_from or 1, (used_d or 0) + 1)
+            open_from = max(open_from or 1, (used_o or 0) + 1)
         work.update(decision_from=decision_from, open_from=open_from)
         now = self._now()
         async with self._sm() as s:
@@ -536,15 +581,16 @@ class HandoffService:
         tag, source = self._write_source(src, work, parts)
         project = tx.memory_context(src.project.name, memory) if src.project is not None else ""
         system = tx.system_prompt(
-            h.depth, h.language, mode=h.mode, decision_from=work.get("decision_from"),
-            open_from=work.get("open_from"), with_project=src.project is not None,
+            h.depth, h.language, mode="consolidated" if src.previous else "new",
+            decision_from=work.get("decision_from"), open_from=work.get("open_from"),
+            with_project=src.project is not None,
         )  # fmt: skip
         raw, finish, t = await self._ask(
-            system, tx.user_prompt(src.facts, tag, source, project),
+            system, tx.user_prompt(src.facts, tag, source, project, src.previous or ""),
             tx.WRITE_MAX_TOKENS[h.depth],
         )  # fmt: skip
         text, cut = tx.cut_preamble(raw)
-        check = tx.post_check(text, src.facts + "\n\n" + src.transcript, src.first_user)
+        check = self._check(text, src)
         work.update(preamble_cut=cut, finish=finish)
         if h.depth == "thorough" and tx.fix_wanted(check):
             work.update(stage="fix", draft=text, check=check)
@@ -556,17 +602,27 @@ class HandoffService:
         if row is not None:
             await self._finish(row, src, text, check)
 
+    @staticmethod
+    def _check(text: str, src: _Source) -> dict[str, Any]:
+        return tx.post_check(
+            text, src.facts + "\n\n" + src.transcript, src.first_user, previous=src.previous
+        )
+
     async def _fix(self, h: Handoff, src: _Source, work: dict[str, Any], parts: list[str]) -> None:
         tag, source = self._write_source(src, work, parts)
         draft, check = str(work.get("draft") or ""), dict(work.get("check") or {})
+        previous = (
+            f"<previous_handoff>\n{src.previous.strip()}\n</previous_handoff>\n\n"
+            if src.previous else ""
+        )  # fmt: skip
         raw, _, t = await self._ask(
             tx.fix_prompt(h.language),
             f"<problems>\n{tx.problems_text(check)}\n</problems>\n\n<handoff>\n{draft}\n"
-            f"</handoff>\n\n<{tag}>\n{source}\n</{tag}>",
+            f"</handoff>\n\n{previous}<{tag}>\n{source}\n</{tag}>",
             tx.WRITE_MAX_TOKENS[h.depth],
         )  # fmt: skip
         fixed, _ = tx.cut_preamble(raw)
-        after = tx.post_check(fixed, src.facts + "\n\n" + src.transcript, src.first_user)
+        after = self._check(fixed, src)
         kept = tx.fix_kept(check, after, draft, fixed)
         work.update(fixed={"kept": kept, "before": check["count"], "after": after["count"]})
         for key in ("draft", "check"):
@@ -577,12 +633,13 @@ class HandoffService:
 
     async def _finish(self, h: Handoff, src: _Source, text: str, check: dict[str, Any]) -> None:
         now = self._now()
+        restored: list[int] = []
+        if src.previous:  # nothing is lost (AX1): what is in neither 5 nor 10 goes back
+            text, restored = tx.restore_open(text, src.previous)
+            check = tx.restored_check(check, restored)
         text, hidden = tx.redact(text)  # a secret the model rebuilt (the mask ran before)
         title = src.conv.title or src.conv.id
-        presets = sorted({t["preset"] for t in h.times or [] if t.get("preset")})
-        meta = (f"{now.astimezone().strftime('%Y-%m-%d %H:%M')} · {', '.join(presets) or '?'} · "
-                f"{h.depth} · prompt {tx.PROMPT_VERSION}")  # fmt: skip
-        doc = tx.document(title, meta, text, src.facts, check)
+        doc = tx.document(title, self._meta(h, now), text, src.facts, check)
         used_d, used_o = tx.numbers_used(text)
         work = dict(h.work or {})
         file_id = note_id = None
@@ -597,8 +654,12 @@ class HandoffService:
             if row is None or row.status not in OPEN:
                 return
             row.status, row.text, row.check = "done", text, check
-            if hidden:
-                row.work = {**(row.work or {}), "redacted": hidden}
+            if hidden or restored:
+                row.work = {
+                    **(row.work or {}),
+                    **({"redacted": hidden} if hidden else {}),
+                    **({"restored": len(restored)} if restored else {}),
+                }
             row.file_id, row.note_id = file_id, note_id
             row.step, row.error = row.steps, error
             row.finished_at = row.updated_at = now
@@ -616,9 +677,84 @@ class HandoffService:
         log.info(
             "handoff written",
             extra={"chars": len(text), "findings": check.get("count", 0),
+                   "restored": len(restored),
                    "stored": "project" if file_id else ("notes" if note_id else "none")},
         )  # fmt: skip
         self._changed(row)
+        if src.previous and row.previous_id is not None:
+            await self._step_back(row.previous_id)
+
+    @staticmethod
+    def _meta(h: Handoff, when: datetime) -> str:
+        presets = sorted({t["preset"] for t in h.times or [] if t.get("preset")})
+        mode = " · összevont" if h.mode == "consolidated" and h.previous_id else ""
+        return (f"{when.astimezone().strftime('%Y-%m-%d %H:%M')} · {', '.join(presets) or '?'} · "
+                f"{h.depth}{mode} · prompt {tx.PROMPT_VERSION}")  # fmt: skip
+
+    async def _step_back(self, previous_id: uuid.UUID) -> None:
+        """The replaced handoff's project file out of the chats' file index (2785); its
+        note in Notes stays as it is."""
+        async with self._sm() as s:
+            prev = await s.get(Handoff, previous_id)
+        if prev is None or prev.file_id is None or prev.project_id is None:
+            return
+        if self._projects is None:
+            return
+        from delve.projects import ProjectError
+
+        try:
+            await self._projects.update_file(
+                prev.project_id, prev.file_id, {"superseded": True}, by=BY
+            )
+        except ProjectError as exc:  # the user deleted it: nothing to step back
+            log.info("replaced handoff's file not marked", extra={"code": exc.code})
+
+    # --- a chat goes on from a handoff (the run manager) -----------------------------------
+
+    async def start_block(self, handoff_id: uuid.UUID, *, top: bool) -> str:
+        """What the pinned block of a chat started from the handoff gets ("" when it is
+        gone or was never finished); `top`: the chat has no project."""
+        async with self._sm() as s:
+            h = await s.get(Handoff, handoff_id)
+            if h is None or h.status != "done" or not h.text:
+                return ""
+            conv = await s.get(Conversation, h.conversation_id)
+            title = (conv.title if conv is not None else None) or h.conversation_id
+            name = None
+            if h.file_id is not None:
+                from delve.db.models import ProjectFile
+
+                file = await s.get(ProjectFile, h.file_id)
+                name = file.name if file is not None else None
+        where = (f'the project file "{name}"' if name
+                 else f'the user\'s Notes, folder "{FOLDER_NAME}"')  # fmt: skip
+        written = (h.finished_at or h.created_at).astimezone().strftime("%Y-%m-%d %H:%M")
+        return tx.start_block(h.text, title=title, written=written, where=where, top=top)
+
+    async def continued(
+        self, handoff_id: uuid.UUID, conversation_id: str, project_id: uuid.UUID | None
+    ) -> None:
+        """A new chat went on from the handoff: `continued_in` is the newest such chat; a
+        chat in another project gets the document among that project's files too (2791)."""
+        async with self._sm() as s:
+            h = await s.get(Handoff, handoff_id, with_for_update=True)
+            if h is None:
+                return
+            h.continued_in = conversation_id
+            h.updated_at = self._now()
+            await s.commit()
+            conv = await s.get(Conversation, h.conversation_id)
+            title = (conv.title if conv is not None else None) or h.conversation_id
+        self._changed(h)
+        if project_id is None or project_id == h.project_id or self._projects is None:
+            return
+        if not h.text:
+            return
+        when = h.finished_at or h.created_at
+        doc = tx.document(title, self._meta(h, when), h.text, h.facts or "", h.check or {})
+        _, error = await self._to_project(project_id, title, when, doc)
+        if error:
+            log.warning("handoff not copied to the other project", extra={"error": error})
 
     async def _to_project(
         self, project_id: uuid.UUID, title: str, now: datetime, doc: str

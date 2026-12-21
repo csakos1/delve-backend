@@ -35,6 +35,7 @@ from delve.db.models import (
     Approval,
     Attachment,
     Conversation,
+    Handoff,
     Message,
     Run,
     RunEvent,
@@ -94,11 +95,23 @@ class NotFound(LookupError):
 class ProjectContext(Protocol):
     """What a chat is told about its project (PR1, `delve.projects.ProjectService`)."""
 
-    async def pin(self, project_id: uuid.UUID) -> tuple[str, dict[str, Any]]: ...
+    async def pin(
+        self, project_id: uuid.UUID, handoff: str | None = None
+    ) -> tuple[str, dict[str, Any]]: ...
 
     async def delta_for(
         self, project_id: uuid.UUID, seen: dict[str, Any]
     ) -> tuple[str | None, dict[str, Any]]: ...
+
+
+class HandoffStart(Protocol):
+    """The handoff a new chat goes on from (AT1b-2, `delve.handoffs.HandoffService`)."""
+
+    async def start_block(self, handoff_id: uuid.UUID, *, top: bool) -> str: ...
+
+    async def continued(
+        self, handoff_id: uuid.UUID, conversation_id: str, project_id: uuid.UUID | None
+    ) -> None: ...
 
 
 class Keep:
@@ -235,6 +248,7 @@ class RunManager:
         self.active_model: Callable[[], Awaitable[ActiveModel]] | None = None
         # PR1: the projects' blocks and updates (set by the app); None: chats get none
         self.projects: ProjectContext | None = None
+        self.handoffs: HandoffStart | None = None
 
     async def _model_now(self) -> ActiveModel:
         if self.active_model is None:
@@ -293,6 +307,7 @@ class RunManager:
         attachment_ids: Sequence[uuid.UUID] = (),
         context: dict[str, Any] | None = None,
         project_id: uuid.UUID | None = None,
+        handoff_id: uuid.UUID | None = None,
     ) -> SubmitResult:
         """Queue a user message as a run.
 
@@ -304,6 +319,9 @@ class RunManager:
         the message and goes into the run's input before the text, which may then be
         empty too. `project_id` (PR1) puts a new conversation into that project
         (ProjectError when it is gone or archived); an existing one keeps its own.
+        `handoff_id` (AT1b-2) starts a new conversation from that finished handoff: its
+        text is a part of the chat's pinned block (NotFound when there is none,
+        InvalidRequest for a conversation that exists or a handoff not written yet).
         """
         if attachment_ids and self._attachments is None:
             raise InvalidRequest("attachments are not available")
@@ -311,6 +329,8 @@ class RunManager:
             raise InvalidRequest("empty message")
         if len(text) > MAX_INPUT_CHARS:
             raise InvalidRequest(f"message longer than {MAX_INPUT_CHARS} characters")
+        if handoff_id is not None and conversation_id is not None:
+            raise InvalidRequest("handoff_id starts a new conversation")
         text_only = bool(attachment_ids) and (await self._model_now()).vision is False
         async with self._sm() as s:
             prev = await self._replay(s, client_msg_id)
@@ -320,11 +340,18 @@ class RunManager:
             if conversation_id is None:
                 if project_id is not None:
                     await usable_project(s, project_id)
+                if handoff_id is not None:
+                    start = await s.get(Handoff, handoff_id)
+                    if start is None:
+                        raise NotFound(f"handoff {handoff_id} not found")
+                    if start.status != "done" or not start.text:
+                        raise InvalidRequest("the handoff is not written yet")
                 conv = Conversation(
                     id=f"c_{uuid.uuid4().hex}",
                     thinking=bool(thinking),
                     origin="schedule" if schedule_id is not None else "app",
                     project_id=project_id,
+                    handoff_id=handoff_id,
                 )
                 s.add(conv)
             else:
@@ -382,6 +409,11 @@ class RunManager:
             position = await self._position(s, run)
             conv_out = conversation_out(conv)
             msg_out = message_out(msg, [attachment_out(a) for a in bound])
+        if created_conv and handoff_id is not None and self.handoffs is not None:
+            try:  # the chain; the chat goes on without it
+                await self.handoffs.continued(handoff_id, conv.id, project_id)
+            except Exception:
+                log.exception("handoff not marked as continued")
         self._hub.publish(
             "conversation.created" if created_conv else "conversation.updated", conv_out
         )
@@ -828,17 +860,21 @@ class RunManager:
     ) -> tuple[str, str | None, dict[str, Any] | None]:
         """(the project block of the chat's runs, the update for this run, what the chat
         knows after it). The block is pinned at the chat's first run (decision 2744, as
-        the profile); a chat without a project pins none. A block or an update that cannot
-        be read now is left out - the next run asks again."""
-        if self.projects is None:
-            return conv.project_block or "", None, None
-        if conv.project_id is None:
+        the profile); a chat without a project pins none - or only the handoff it started
+        from (AT1b-2), which in a project is a part of the project's block. A block or an
+        update that cannot be read now is left out - the next run asks again."""
+        if conv.project_id is None or self.projects is None:
             if conv.project_block is None:
-                conv.project_block = ""
+                try:
+                    conv.project_block = await self._start_of(conv, top=True)
+                except Exception:
+                    log.exception("starting handoff not readable")
+                    return "", None, None
             return conv.project_block, None, None
         if conv.project_block is None:
             try:
-                text, seen = await self.projects.pin(conv.project_id)
+                start = await self._start_of(conv, top=False)
+                text, seen = await self.projects.pin(conv.project_id, start or None)
             except Exception:
                 log.exception("project block not readable")
                 return "", None, None
@@ -855,6 +891,12 @@ class RunManager:
             return conv.project_block, None, None
         run.project_delta = update_text
         return conv.project_block, update_text, seen if update_text else None
+
+    async def _start_of(self, conv: Conversation, *, top: bool) -> str:
+        """The handoff the chat started from, as its block gets it ("" without one)."""
+        if conv.handoff_id is None or self.handoffs is None:
+            return ""
+        return await self.handoffs.start_block(conv.handoff_id, top=top)
 
     async def _create_with_retry(
         self,

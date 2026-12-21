@@ -1,6 +1,8 @@
 """Handoffs (AT1): the text side (masking, parts, the check, the numbers used) and the
 service - a request, the steps between runs, the long chat in parts, the fix round, where a
-finished one is stored, the project's numbers, failures, cancelling - and the API."""
+finished one is stored, the project's numbers, failures, cancelling - and the API; then
+how they go on (AT1b-2): a consolidated handoff that loses no open item, the replaced
+one's file stepping back, and a new chat started from a handoff."""
 
 from __future__ import annotations
 
@@ -13,6 +15,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from delve.db.models import (
@@ -37,7 +40,9 @@ from delve.projects import ProjectService
 
 from .fake_hermes import FakeHermes, StreamingASGITransport
 from .fake_llama import FakeLlama
+from .harness import Harness, make_harness
 from .test_api import auth, chat, hello
+from .test_attachments import run_bodies
 
 pg = pytest.mark.pg
 
@@ -148,7 +153,7 @@ def test_the_check_skips_patterns_and_softens_made_up_paths() -> None:
 
 def test_prompt_v2_1() -> None:
     sp = tx.fold(tx.system_prompt("detailed", "Hungarian"))
-    assert tx.PROMPT_VERSION == "v2.1"
+    assert tx.PROMPT_VERSION == "v2.2" and "10. Lezárt" not in sp
     assert "in the user's voice to the new assistant" in sp and "Never address the user" in sp
     assert "also when its result still waits for an approval" in sp
     assert "nothing inferred" in sp and "not even old, revoked or invalid ones" in sp
@@ -605,6 +610,277 @@ def test_api(client: TestClient, token: str, fake: FakeHermes, llama: FakeLlama)
 
 def test_contract_has_the_handoffs() -> None:
     doc = json.loads((Path(__file__).resolve().parents[1] / "docs" / "contract.json").read_text())
-    assert doc["api_revision"] >= 37
+    assert doc["api_revision"] >= 38
+    assert "handoff_id" in doc["shapes"]["conversation"]
+    assert {"restored", "previous_id", "continued_in"} <= set(doc["shapes"]["handoff"])
+    assert "superseded" in doc["shapes"]["project_file"]
     assert "handoffs.updated" in doc["ws"]["server_events"]
     assert {"handoff", "handoff_detail", "handoffs", "handoff_in"} <= set(doc["shapes"])
+
+
+# --- going on (AT1b-2) -----------------------------------------------------------------------
+
+# the chat went on: the push is done, a new question came up; N7 is not mentioned at all
+NEXT = (
+    GOOD.replace("6. döntés (felhasználó): a push vár.",
+                 "6. döntés (felhasználó): a push vár.\n7. döntés (felhasználó): 30 nap megőrzés.")
+    .replace("N7. `offset_c = -0.8` – javaslat (asszisztens), nincs válasz.",
+             "N8. A riasztás csatornája – nincs válasz.")
+    + "## 10. Lezárt\n- a push (6. lépés): kész, `a91d3b7`.\n"
+)  # fmt: skip
+
+
+def test_open_items_of_a_handoff() -> None:
+    text = GOOD.replace(
+        "N7. `offset_c = -0.8` – javaslat (asszisztens), nincs válasz.",
+        "- **N7** – `offset_c = -0.8`: javaslat,\n  nincs válasz.\n- N9: retention?\n\n"
+        "Megjegyzés, nem tétel.\n1. N12 a Grafana-token",
+    )
+    assert tx.open_items(text) == {
+        7: "- **N7** – `offset_c = -0.8`: javaslat,\n  nincs válasz.",
+        9: "- N9: retention?",
+        12: "1. N12 a Grafana-token",
+    }
+    assert tx.open_items(GOOD.replace("N7. ", "A(z) N7 tétel: ")) == {}  # not at the line's start
+    assert tx.numbers_used(NEXT) == (7, 8)
+    assert tx.numbers_used(NEXT + "- N11: megválaszolva.\n") == (7, 11)
+
+
+def test_no_open_item_is_lost() -> None:
+    source = "a91d3b7 thermo-logger.service interval_s = 30 cd ~/src/pi-thermo && git push"
+    check = tx.post_check(NEXT, source, previous=GOOD)
+    assert check["kinds"] == {"open_lost": 1}, check  # `offset_c`, `28-…`: the previous has them
+    lost = check["issues"][0]
+    assert lost["value"] == "N7" and lost["closest"].startswith("N7. `offset_c = -0.8`")
+    assert tx.fix_wanted(check) and "open item N7 of the previous handoff" in tx.problems_text(
+        check
+    )
+    text, back = tx.restore_open(NEXT, GOOD)
+    assert back == [7]
+    assert (
+        "N8. A riasztás csatornája – nincs válasz.\n"
+        "- N7. `offset_c = -0.8` – javaslat (asszisztens), nincs válasz. "
+        "*(az előző átadóból, gépi átvétel)*\n## 6. Következő lépések" in text
+    )
+    after = tx.restored_check(check, back)
+    assert after["kinds"] == {"open_restored": 1} and not tx.fix_wanted(after)
+    assert tx.restore_open(text, GOOD) == (text, [])  # once
+    closed = NEXT + "- N7: az offset marad 0, a felhasználó döntött.\n"
+    assert tx.post_check(closed, source, previous=GOOD)["count"] == 0
+    assert tx.restore_open(closed, GOOD)[1] == []
+    # an empty section 5 is filled, a missing one comes back before the sixth
+    empty = NEXT.replace("N8. A riasztás csatornája – nincs válasz.", "—")
+    assert "kockázatok\n- N7. `offset_c" in tx.restore_open(empty, GOOD)[0]
+    gone = empty.replace("## 5. Nyitott kérdések és kockázatok\n—\n", "")
+    again = tx.restore_open(gone, GOOD)[0]
+    assert "—\n## 5. Nyitott kérdések és kockázatok\n- N7. `offset_c" in again
+    assert again.index("## 5.") < again.index("## 6.")
+    # without section 10 a consolidated handoff misses a section
+    kinds = tx.post_check(GOOD, source, previous=GOOD)["kinds"]
+    assert kinds == {"section_missing": 1}
+
+
+def test_the_consolidated_prompt() -> None:
+    sp = tx.fold(tx.system_prompt("detailed", "Hungarian", mode="consolidated",
+                                  decision_from=7, open_from=8))  # fmt: skip
+    assert "Write ONE updated, self-contained handoff that replaces it" in sp
+    assert "an item you keep keeps its number" in sp and "## 10. Lezárt" in sp
+    assert "Number the decisions - the new ones from 7. on (7., 8., ...)" in sp
+    assert "the open items - the new ones from N8 on" in sp
+    up = tx.user_prompt("f", "conversation", "t", "<project/>\n\n", GOOD)
+    assert up.startswith("<project/>\n\n<previous_handoff>\n## 1. Cél")
+    assert "</previous_handoff>\n\n<facts>\nf\n</facts>" in up
+    assert "<previous_handoff>" not in tx.user_prompt("f", "conversation", "t")
+    assert "open item of the previous handoff that is missing" in tx.fix_prompt("Hungarian")
+
+
+def test_the_block_a_chat_starts_from() -> None:
+    block = tx.start_block(GOOD, title="Pi-thermo", written="2026-12-20 22:00",
+                           where='the project file "Átadó.md"')  # fmt: skip
+    assert block.startswith(
+        '### Handoff this chat continues from (written 2026-12-20 22:00 from the chat "Pi-thermo")'
+    )
+    assert "\n\n#### 1. Cél\nA `thermo-logger.service` javítása." in block
+    assert "\n## " not in block and "cut here" not in block
+    assert tx.start_block(GOOD, title="t", written="w", where="x", top=True).startswith("## H")
+    long = GOOD + "\n".join(f"sor {i} " + "z" * 80 for i in range(400))
+    cut = tx.start_block(long, title="t", written="w", where='the project file "Átadó.md"')
+    assert len(cut) < tx.START_CHARS + 400
+    assert cut.endswith('z\n(… cut here; the whole handoff: the project file "Átadó.md")')
+
+
+async def _project_chat(db: async_sessionmaker[AsyncSession], hs: dict[str, Any]) -> None:
+    await hs["projects"].create({"name": "Kert"}, by="pixel", project_id=P1)
+    async with db() as s:
+        p = await s.get(Project, P1)
+        assert p is not None
+        p.next_decision_no, p.next_open_no = 5, 7
+        await s.commit()
+    await _seed(db, project_id=P1)
+
+
+@pg
+async def test_the_next_handoff_of_a_chat_replaces_the_first_and_loses_nothing(
+    db: async_sessionmaker[AsyncSession], hs: dict[str, Any], fl: FakeLlama
+) -> None:
+    svc: HandoffService = hs["svc"]
+    projects: ProjectService = hs["projects"]
+    await _project_chat(db, hs)
+    with pytest.raises(HandoffError) as exc:
+        await svc.request("c_1", mode="consolidated", by="pixel")
+    assert exc.value.code == "no_previous" and exc.value.status == 409
+    first = await svc.request("c_1", by="pixel")
+    assert first["mode"] == "new" and first["previous_id"] is None
+    await _drain(svc)
+    one = await _row(db, first["id"])
+    assert one.status == "done" and one.file_id is not None
+
+    fl.reply = lambda body: NEXT
+    second = await svc.request("c_1", by="pixel")
+    assert second["mode"] == "consolidated" and second["previous_id"] == first["id"]
+    await _drain(svc)
+    two = await _row(db, second["id"])
+    assert two.status == "done" and two.previous_id == one.id
+    system, user = (m["content"] for m in fl.chats[-1]["messages"])
+    assert "that replaces it" in system and "## 10. Lezárt" in system
+    assert "the new ones from 7. on" in system and "the new ones from N8 on" in system
+    assert "<previous_handoff>\n## 1. Cél" in user
+    assert two.text is not None and "- N7. `offset_c = -0.8`" in two.text
+    assert "*(az előző átadóból, gépi átvétel)*" in two.text
+    assert two.check is not None and two.check["kinds"] == {"open_restored": 1}
+    out = (await svc.get(two.id))["handoff"]
+    assert out["restored"] == 1 and out["check"]["count"] == 1
+    assert (two.decision_from, two.decision_to, two.open_from, two.open_to) == (7, 7, 8, 8)
+    async with db() as s:
+        p = await s.get(Project, P1)
+        old = await s.get(ProjectFile, one.file_id)
+        new = await s.get(ProjectFile, two.file_id)
+    assert p is not None and (p.next_decision_no, p.next_open_no) == (8, 9)
+    assert old is not None and old.superseded and new is not None and not new.superseded
+    block, _ = await projects.pin(P1)
+    assert new.name in block and "(+1 older handoffs that newer ones replaced" in block
+    assert block.count("- Átadó – Pi-thermo") == 1
+    doc = (await projects.locate(P1, two.file_id))[1].read_text()
+    assert "· detailed · összevont · prompt v2.2*" in doc and "open_restored: N7" in doc
+
+    third = await svc.request("c_1", mode="new", by="pixel")  # from the chat alone
+    assert third["mode"] == "new" and third["previous_id"] is None
+    await _drain(svc)
+    assert "<previous_handoff>" not in fl.chats[-1]["messages"][1]["content"]
+    async with db() as s:
+        still = await s.get(ProjectFile, two.file_id)
+    assert still is not None and not still.superseded
+
+
+@pg
+async def test_thorough_asks_the_model_to_put_a_lost_item_back(
+    db: async_sessionmaker[AsyncSession], hs: dict[str, Any], fl: FakeLlama
+) -> None:
+    svc: HandoffService = hs["svc"]
+    await _seed(db)
+    await svc.request("c_1", by="pixel")
+    await _drain(svc)
+    closed = NEXT + "- N7: az offset marad 0 – a felhasználó döntött.\n"
+    answers = iter([NEXT, closed])
+    fl.reply = lambda body: next(answers)
+    hid = (await svc.request("c_1", depth="thorough", by="pixel"))["id"]
+    await _drain(svc)
+    h = await _row(db, hid)
+    assert h.status == "done" and h.text == closed.strip()
+    assert (h.work or {})["fixed"] == {"kept": True, "before": 1, "after": 0}
+    assert "restored" not in (h.work or {}) and h.check is not None and h.check["count"] == 0
+    fix = fl.chats[-1]["messages"][1]["content"]
+    assert "open item N7 of the previous handoff is missing; it stood as: N7. `offset_c" in fix
+    assert "<previous_handoff>\n## 1. Cél" in fix
+    system = fl.chats[-2]["messages"][0]["content"]  # without a project: on after the kept
+    assert "the new ones from 7. on" in system and "the new ones from N8 on" in system
+
+
+@pytest.fixture
+async def hh(db: async_sessionmaker[AsyncSession], hs: dict[str, Any]) -> AsyncIterator[Harness]:
+    async def persona() -> str:
+        return "## About the user\n- Ákos"
+
+    async with make_harness(db, persona=persona) as h:
+        h.mgr.projects = hs["projects"]
+        h.mgr.handoffs = hs["svc"]
+        await h.mgr.start()
+        yield h
+
+
+@pg
+async def test_a_new_chat_goes_on_from_a_handoff(
+    db: async_sessionmaker[AsyncSession], hs: dict[str, Any], hh: Harness
+) -> None:
+    svc: HandoffService = hs["svc"]
+    projects: ProjectService = hs["projects"]
+    h = hh
+    await _project_chat(db, hs)
+    await _seed(db, "c_2")  # a chat without a project
+    in_project = (await svc.request("c_1", by="pixel"))["id"]
+    await _drain(svc)
+    queued = (await svc.request("c_2", by="pixel"))["id"]
+    with pytest.raises(Exception, match="not written yet"):
+        await h.send("folytassuk", handoff_id=uuid.UUID(queued))
+    with pytest.raises(Exception, match="starts a new conversation"):
+        await h.send("folytassuk", handoff_id=uuid.UUID(in_project), conversation_id="c_1")
+    with pytest.raises(LookupError):
+        await h.send("folytassuk", handoff_id=uuid.uuid4())
+    await _drain(svc)
+    plain = queued
+
+    for name in ("a", "e1", "e2", "think"):
+        h.fake.enqueue(f"protocol/{name}")
+    # in the same project: the handoff inside the project's block, before the memory
+    conv, _ = await h.send("A push vár; nézd meg a tokent.", project_id=P1,
+                           handoff_id=uuid.UUID(in_project))  # fmt: skip
+    await h.settle()
+    async with db() as s:
+        row = await s.get(Conversation, conv)
+    assert row is not None and row.handoff_id == uuid.UUID(in_project)
+    first = run_bodies(h.fake)[0]
+    block = row.project_block or ""
+    assert first["instructions"] == f"## About the user\n- Ákos\n\n{block}"
+    assert first["input"] == "A push vár; nézd meg a tokent."
+    start = block.index("### Handoff this chat continues from (written 2026-12-20 23:00")
+    assert block.index("### Project files") < start < block.index("### Project memory")
+    assert 'from the chat "Pi-thermo")' in block and "#### 9. Indító üzenet" in block
+    assert "Melléklet: Gépi adatok" not in block
+    assert (await _row(db, in_project)).continued_in == conv
+    async with db() as s:
+        files = list((await s.execute(select(ProjectFile))).scalars())
+    assert len(files) == 1  # the same project: no second copy
+
+    await h.send("és most?", conversation_id=conv)  # pinned: the same head again
+    await h.settle()
+    assert run_bodies(h.fake)[1]["instructions"] == first["instructions"]
+
+    # without a project: a block of its own after the profile
+    conv2, _ = await h.send("Folytassuk.", handoff_id=uuid.UUID(plain))
+    await h.settle()
+    third = run_bodies(h.fake)[2]["instructions"]
+    assert third.startswith(
+        "## About the user\n- Ákos\n\n## Handoff this chat continues from (written"
+    )
+    assert "### 1. Cél" in third and "## Project:" not in third
+    async with db() as s:
+        row2 = await s.get(Conversation, conv2)
+    assert row2 is not None and row2.project_block == third.split("\n\n", 1)[1]
+
+    # into another project: the document goes among its files too
+    other = uuid.UUID("018f0000-0000-7000-8000-00000000e002")
+    await projects.create({"name": "Ház"}, by="pixel", project_id=other)
+    conv3, _ = await h.send("Itt folytatom.", project_id=other, handoff_id=uuid.UUID(plain))
+    await h.settle()
+    async with db() as s:
+        copies = list(
+            (await s.execute(select(ProjectFile).where(ProjectFile.project_id == other))).scalars()
+        )
+    assert [f.name.startswith("Átadó – Pi-thermo – ") for f in copies] == [True]
+    assert (await _row(db, plain)).continued_in == conv3
+    fourth = run_bodies(h.fake)[3]["instructions"]
+    assert "## Project: Ház" in fourth and "### Handoff this chat continues from" in fourth
+
+    # the chat's first handoff replaces the one it started from
+    out = await svc.request(conv, by="pixel")
+    assert out["mode"] == "consolidated" and out["previous_id"] == in_project

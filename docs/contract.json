@@ -1,5 +1,5 @@
 {
-  "api_revision": 37,
+  "api_revision": 38,
   "rest": [
     {
       "method": "GET",
@@ -624,6 +624,7 @@
         "warn": true
       },
       "created_at": true,
+      "handoff_id": true,
       "id": true,
       "last_run_id": true,
       "origin": true,
@@ -1743,6 +1744,7 @@
       "snapshot_at": true,
       "source": true,
       "summary": true,
+      "superseded": true,
       "text_chars": true,
       "text_state": true,
       "updated_at": true
@@ -1797,7 +1799,8 @@
       "cloud": true,
       "link_path": true,
       "name": true,
-      "summary": true
+      "summary": true,
+      "superseded": true
     },
     "handoffs": {
       "data": "handoff[]",
@@ -1835,6 +1838,7 @@
       "previous_id": true,
       "project_id": true,
       "redacted": true,
+      "restored": true,
       "started_at": true,
       "status": true,
       "step": true,
@@ -1892,6 +1896,7 @@
           "attachment_ids",
           "context",
           "conversation_id",
+          "handoff_id",
           "project_id",
           "thinking"
         ]
@@ -2004,6 +2009,7 @@
         "archived",
         "context",
         "created_at",
+        "handoff_id",
         "id",
         "last_run_id",
         "origin",
@@ -2018,6 +2024,7 @@
         "archived",
         "context",
         "created_at",
+        "handoff_id",
         "id",
         "last_run_id",
         "origin",

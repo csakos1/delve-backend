@@ -240,6 +240,7 @@ def create_app(
             wake=manager.wake,
         )
         app.state.handoffs = handoffs
+        manager.handoffs = handoffs
         jobs = JobsService(sessionmaker, hub, push=push.terminal)
         app.state.jobs = jobs
         timeline = TimelineService(

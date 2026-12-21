@@ -40,6 +40,7 @@ def conversation_out(c: Conversation) -> dict[str, Any]:
         "origin": c.origin,
         "last_run_id": c.last_run_id,
         "project_id": str(c.project_id) if c.project_id else None,
+        "handoff_id": str(c.handoff_id) if c.handoff_id else None,
         "context": {
             "tokens": c.context_tokens,
             "max": c.context_max,

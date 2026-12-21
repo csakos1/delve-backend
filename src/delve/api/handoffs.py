@@ -18,7 +18,7 @@ from delve.handoffs import HandoffError, HandoffService
 router = APIRouter(prefix="/api/v1")
 
 Depth = Literal["brief", "detailed", "thorough"]
-Mode = Literal["new"]
+Mode = Literal["new", "consolidated"]
 
 
 def _service(request: Request) -> HandoffService:
@@ -34,7 +34,7 @@ class HandoffNew(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     depth: Depth = "detailed"
-    mode: Mode = "new"
+    mode: Mode | None = None
     language: Annotated[str, Field(min_length=1, max_length=40)] = "Hungarian"
 
 
@@ -42,8 +42,11 @@ class HandoffNew(BaseModel):
 async def request_handoff(
     request: Request, device: Device, conversation_id: str, body: HandoffNew | None = None
 ) -> Any:
-    """A handoff of the chat as it is now: `handoff` (queued). 409 `handoff_running` while
-    one of the chat is being written, `empty_chat` without messages."""
+    """A handoff of the chat as it is now: `handoff` (queued). Without `mode` it is
+    `consolidated` when the chat has a previous handoff (written from it, or the one it
+    started from), else `new`. 409 `handoff_running` while one of the chat is being
+    written, `empty_chat` without messages, `no_previous` for a consolidated one with
+    nothing to replace."""
     body = body or HandoffNew()
     try:
         return await _service(request).request(

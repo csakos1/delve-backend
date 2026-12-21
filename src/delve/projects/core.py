@@ -130,6 +130,7 @@ def file_out(f: ProjectFile) -> dict[str, Any]:
         "summary": f.summary,
         "cloud": f.cloud,
         "always": f.always,
+        "superseded": f.superseded,
         "snapshot_at": _iso(f.snapshot_at),
         "by": f.created_by,
         "created_at": _iso(f.created_at),

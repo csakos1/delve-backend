@@ -124,6 +124,7 @@ def render_project(
                     "text": f"{TEXT_SUBDIR}/{f.id}.txt" if f.text_state == "ok" else None,
                     "text_state": f.text_state,
                     "summary": f.summary,
+                    "superseded": f.superseded,
                     "snapshot": _iso(f.snapshot_at),
                     "updated": _iso(f.updated_at),
                 }
@@ -177,6 +178,8 @@ def render_overview(
         )
         link = f" (linked: {f.link_path})" if f.source == "link" else ""
         about = f" - {f.summary}" if f.summary else ""
+        if f.superseded:
+            about += " (an older handoff: a newer one replaced it)"
         lines.append(f"- {f.name}{link}, {_size(f.size_bytes)}: {where}{about}")
     lines += ["", "## Chats (newest first)"]
     if not chats:

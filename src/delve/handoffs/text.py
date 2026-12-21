@@ -12,6 +12,12 @@ message longer than a part goes on in pieces split at line ends (decision 2749).
 The check (AX9, 2748) is what a machine can see: identifiers in backticks that the chat does
 not have, words in another script or English, a missing section, a code block without
 `bash`, a starting message that copies the chat's first one.
+
+A consolidated handoff (AT1b-2, decision 2730) replaces the one its chat started from or the
+one written from it before: the model gets that as `<previous_handoff>`, an item it keeps
+keeps its number, and what is closed goes under "10. Lezárt". No open item is lost (AX1): the
+check looks for every `N…` of the previous one under 5 or 10, and one that is in neither is
+put back under 5 as it stood (decision 2784).
 """
 
 from __future__ import annotations
@@ -22,7 +28,7 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
-PROMPT_VERSION = "v2.1"
+PROMPT_VERSION = "v2.2"
 CHARS_PER_TOKEN = 2.4  # no tokenizer here: a careful ratio (Strata has none either)
 MAP_RATIO = 0.55  # of the model's window: above it the chat goes in parts (2746)
 PART_TOKENS = 30_000
@@ -30,9 +36,10 @@ PART_WINDOW_RATIO = 0.4
 MAP_MAX_TOKENS = 2_500
 WRITE_MAX_TOKENS = {"brief": 3_000, "detailed": 6_000, "thorough": 6_000}
 DEPTHS = ("brief", "detailed", "thorough")
-MODES = ("new",)  # AT1b: consolidated, supplement
+MODES = ("new", "consolidated")  # supplement: later, if ever (decision 2786)
 MEMORY_CONTEXT_CHARS = 6_000
 FIRST_USER_CHARS = 2_000
+START_CHARS = 19_200  # ~8K tokens of a handoff in the block of the chat it starts (2790)
 
 SECTIONS = (
     "1. Cél",
@@ -45,6 +52,7 @@ SECTIONS = (
     "8. A felhasználó kérései erre a feladatra",
     "9. Indító üzenet",
 )
+CLOSED = "10. Lezárt"
 
 HANDOFF_SYSTEM = """You write handoff documents. A handoff lets someone who has never seen this
 conversation continue the work in a new chat without asking anything. The reader is
@@ -110,15 +118,31 @@ requests - nothing inferred; "—" if none.
 ## 9. Indító üzenet
 2-5 sentences the user sends as the first message of the new chat, written in the user's
 voice to the new assistant: where the work stands, what comes next, what to do or ask
-first. Never address the user, never repeat the conversation's first message.
+first. Never address the user, never repeat the conversation's first message.{extra_sections}
 Write "—" under a section that has nothing. Number the decisions {decisions} and the open
 items {open_items}."""
+
+CLOSED_SECTION = """
+## 10. Lezárt
+The previous handoff's open items and next steps that are closed now: the number where it
+had one, what it was, and why it is closed (done, answered, dropped) - one line each."""
 
 PROJECT_RULE = """
 12. <project> is the project's memory, which the reader also sees: refer to an entry by its
     number (#12) instead of repeating it, unless the conversation changed it."""
 
-MODE_RULES = {"new": "Write one self-contained handoff."}
+MODE_RULES = {
+    "new": "Write one self-contained handoff.",
+    "consolidated": """<previous_handoff> is the handoff this conversation went on from. Write ONE
+updated, self-contained handoff that replaces it - the reader will not see the previous one:
+- keep what is still true, update what the conversation changed, drop what is done or
+  obsolete; what the previous handoff says and the conversation does not touch is still true;
+- an item you keep keeps its number (a decision's "12.", an open item's "N7"); only new
+  items get new numbers;
+- every open item (section 5) and every next step (section 6) of the previous handoff ends
+  up either still open here, or under "## 10. Lezárt" with one line saying why it is
+  closed. Never drop one silently; an open item the conversation did not touch stays open.""",
+}
 
 LENGTH = {
     "brief": "typically 200-500 words",
@@ -145,7 +169,10 @@ Fix exactly these problems and change nothing else:
 - a word in another language: write it in {language};
 - a missing section: add it, with "—" if it has nothing;
 - a starting message (section 9) that repeats the conversation's first message: rewrite it so
-  it continues from the current state.
+  it continues from the current state;
+- an open item of the previous handoff that is missing: put it back under section 5 with its
+  number as it stood, or - only if the conversation closed it - under "## 10. Lezárt" with
+  one line saying why.
 Keep every other line word for word. Output only the corrected handoff, starting with the
 line "## 1. Cél"."""
 
@@ -402,11 +429,17 @@ def needs_parts(transcript: str, ctx: int) -> bool:
 # --- prompts ---------------------------------------------------------------------------------
 
 
-def numbering(decision_from: int | None, open_from: int | None) -> tuple[str, str]:
+def numbering(
+    decision_from: int | None, open_from: int | None, *, kept: bool = False
+) -> tuple[str, str]:
+    """How the prompt tells the numbers; `kept`: a consolidated handoff, whose kept items
+    keep theirs."""
     d = f"from {decision_from}. on ({decision_from}., {decision_from + 1}., ...)" \
         if decision_from else "1., 2., ..."  # fmt: skip
     o = f"from N{open_from} on (N{open_from}, N{open_from + 1}, ...)" \
         if open_from else "N1, N2, ..."  # fmt: skip
+    if kept:
+        d, o = f"- the new ones {d}", f"- the new ones {o}"
     return d, o
 
 
@@ -419,10 +452,12 @@ def system_prompt(
     open_from: int | None = None,
     with_project: bool = False,
 ) -> str:
-    d, o = numbering(decision_from, open_from)
+    kept = mode == "consolidated"
+    d, o = numbering(decision_from, open_from, kept=kept)
     return HANDOFF_SYSTEM.format(
         language=language, length_hint=LENGTH[depth], mode_rules=MODE_RULES[mode],
         decisions=d, open_items=o, project_rule=PROJECT_RULE if with_project else "",
+        extra_sections=CLOSED_SECTION if kept else "",
     )  # fmt: skip
 
 
@@ -442,7 +477,11 @@ def memory_context(name: str, entries: Sequence[tuple[int, str, str]]) -> str:
     return f'<project name="{name}">\n{body}\n</project>\n\n'
 
 
-def user_prompt(facts: str, source_tag: str, source: str, project: str = "") -> str:
+def user_prompt(
+    facts: str, source_tag: str, source: str, project: str = "", previous: str = ""
+) -> str:
+    if previous:
+        project += f"<previous_handoff>\n{previous.strip()}\n</previous_handoff>\n\n"
     return (
         f"{project}<facts>\n{facts}\n</facts>\n\n<{source_tag}>\n{source}\n</{source_tag}>\n\n"
         "Write the handoff now."
@@ -519,9 +558,16 @@ def _source_tokens(source: str) -> list[str]:
     return sorted(toks)
 
 
-def post_check(text: str, source: str, first_user: str = "") -> dict[str, Any]:
-    """The machine check of a handoff against the (masked) chat it was written from."""
+def post_check(
+    text: str, source: str, first_user: str = "", *, previous: str | None = None
+) -> dict[str, Any]:
+    """The machine check of a handoff against the (masked) chat it was written from.
+    `previous`: the handoff a consolidated one replaces - its identifiers count as the
+    chat's, section 10 is wanted, and every open item of it must be under 5 or 10
+    (`open_lost`, with the item as it stood in `closest`)."""
     issues: list[dict[str, Any]] = []
+    if previous:
+        source = f"{source}\n\n{previous}"
     src = fold(source)
     src_lower = src.lower()
     prose = FENCE.sub(" ", text)
@@ -567,9 +613,12 @@ def post_check(text: str, source: str, first_user: str = "") -> dict[str, Any]:
         issues.append({
             "kind": "english", "value": ", ".join(f"{k}×{n}" for k, n in sorted(words.items()))
         })  # fmt: skip
-    for i, name in enumerate(SECTIONS, 1):
+    for i, name in enumerate((*SECTIONS, CLOSED) if previous else SECTIONS, 1):
         if not re.search(rf"(?m)^#{{1,3}}\s*{i}\.", text):
             issues.append({"kind": "section_missing", "value": f"## {name}"})
+    if previous:
+        for no, item in open_lost(text, previous).items():
+            issues.append({"kind": "open_lost", "value": f"N{no}", "closest": item[:300]})
     opening = [m.group(1).strip() for m in FENCE_OPEN.finditer(text)][0::2]
     bare = sum(1 for lang in opening if lang == "")
     if bare:
@@ -603,15 +652,21 @@ def problems_text(check: dict[str, Any]) -> str:
             out.append(f"- missing section: {value}")
         elif kind == "start_copies_first":
             out.append("- section 9 repeats the conversation's first message")
+        elif kind == "open_lost":
+            out.append(
+                f"- open item {value} of the previous handoff is missing; it stood as: "
+                f"{it.get('closest') or value}"
+            )
     return "\n".join(out)
 
 
-SOFT = ("fence_no_bash", "path_unverified")
+SOFT = ("fence_no_bash", "path_unverified", "open_restored")
 
 
 def fix_wanted(check: dict[str, Any]) -> bool:
     """Only what a fix round can mend: not a bare code fence, nor a path the chat makes up
-    from a directory and a name (it may well be right - a warning in the preview)."""
+    from a directory and a name (it may well be right - a warning in the preview), nor an
+    open item that was put back already."""
     return any(it["kind"] not in SOFT for it in check["issues"])
 
 
@@ -632,10 +687,104 @@ OPEN_NO = re.compile(r"\bN(\d{1,6})\b")
 
 
 def numbers_used(text: str) -> tuple[int | None, int | None]:
-    """The highest decision number in section 3 and open-item number in section 5."""
+    """The highest decision number in section 3 and open-item number in sections 5 and 10."""
     ds = [int(x) for x in DECISION_NO.findall(section(text, 3))]
-    os_ = [int(x) for x in OPEN_NO.findall(section(text, 5))]
+    os_ = [int(x) for x in OPEN_NO.findall(section(text, 5) + "\n" + section(text, 10))]
     return (max(ds) if ds else None), (max(os_) if os_ else None)
+
+
+# --- nothing is lost (AX1) -------------------------------------------------------------------
+
+OPEN_ITEM = re.compile(r"^\s*(?:[-*+]\s+|\d{1,3}[.)]\s+)?(?:\*\*|__)?N(\d{1,6})\b")
+RESTORED = "*(az előző átadóból, gépi átvétel)*"
+
+
+def open_items(text: str) -> dict[int, str]:
+    """The open items of section 5 by number: an item is the line that starts with its
+    `N…` and the lines under it up to the next item or an empty line."""
+    items: dict[int, list[str]] = {}
+    cur: int | None = None
+    for line in section(text, 5).split("\n"):
+        m = OPEN_ITEM.match(line)
+        if m:
+            cur = int(m.group(1))
+            if cur in items:  # the same number twice: the first stands
+                cur = None
+            else:
+                items[cur] = [line.strip()]
+        elif not line.strip() or line.lstrip().startswith("#"):
+            cur = None
+        elif cur is not None:
+            items[cur].append(line.rstrip())
+    return {no: "\n".join(lines) for no, lines in items.items()}
+
+
+def open_lost(text: str, previous: str) -> dict[int, str]:
+    """The previous handoff's open items that are neither under 5 nor under 10 here."""
+    here = {int(x) for x in OPEN_NO.findall(section(text, 5) + "\n" + section(text, 10))}
+    return {no: item for no, item in open_items(previous).items() if no not in here}
+
+
+def restore_open(text: str, previous: str) -> tuple[str, list[int]]:
+    """The lost open items back at the end of section 5, as they stood, marked (decision
+    2784); (the text, the numbers put back)."""
+    lost = open_lost(text, previous)
+    if not lost:
+        return text, []
+    added = "\n".join(
+        (item if item.lstrip().startswith(("-", "*", "+")) else f"- {item}") + f" {RESTORED}"
+        for _, item in sorted(lost.items())
+    )
+    head = re.search(r"(?m)^#{1,3}\s*5\.[^\n]*\n", text)
+    if head is None:  # no section 5 at all: before the first later one, or at the end
+        later = re.search(r"(?m)^#{1,3}\s*(?:[6-9]|\d{2,})\.", text)
+        at = later.start() if later else len(text)
+        before = text[:at].rstrip("\n")
+        block = f"## {SECTIONS[4]}\n{added}\n"
+        return (before + "\n" if before else "") + block + text[at:], sorted(lost)
+    nxt = re.search(r"(?m)^#{1,3}\s*\d+\.", text[head.end() :])
+    end = head.end() + nxt.start() if nxt else len(text)
+    body = text[head.end() : end].strip("\n")
+    body = added if body.strip() in ("", "—", "-", "–") else f"{body}\n{added}"
+    return text[: head.end()] + body + "\n" + text[end:], sorted(lost)
+
+
+def restored_check(check: dict[str, Any], restored: Sequence[int]) -> dict[str, Any]:
+    """The check after `restore_open`: what was put back is told, not missing."""
+    back = {f"N{no}" for no in restored}
+    issues = [
+        {**it, "kind": "open_restored"}
+        if it["kind"] == "open_lost" and it["value"] in back else it
+        for it in check.get("issues", [])
+    ]  # fmt: skip
+    kinds: dict[str, int] = {}
+    for it in issues:
+        kinds[it["kind"]] = kinds.get(it["kind"], 0) + 1
+    return {"issues": issues, "kinds": kinds, "count": len(issues)}
+
+
+# --- the handoff a chat starts from (2776, 2790) ---------------------------------------------
+
+
+def start_block(text: str, *, title: str, written: str, where: str, top: bool = False) -> str:
+    """A handoff as the chat that goes on from it reads it, in the pinned head of its runs'
+    instructions: the model's text (no machine facts), at most `START_CHARS` cut at a line's
+    end. `where`: where the whole document is; `top`: a chat without a project (its own
+    block, not a part of the project's)."""
+    body = text.strip()
+    if len(body) > START_CHARS:
+        cut = body.rfind("\n", 0, START_CHARS)
+        body = body[: cut if cut > START_CHARS // 2 else START_CHARS].rstrip()
+        body += f"\n(… cut here; the whole handoff: {where})"
+    # its headings one level under the block's, so the block keeps its outline
+    body = re.sub(r"(?m)^(#{1,5})(?=\s)", lambda m: m.group(1) + "##", body)
+    head = "##" if top else "###"
+    return (
+        f'{head} Handoff this chat continues from (written {written} from the chat "{title}")\n'
+        "A model wrote it from an earlier chat the user worked in; this chat goes on from "
+        "where it ends. It is context - what to do now is in the user's messages.\n\n"
+        f"{body}"
+    )
 
 
 def document(title: str, meta: str, text: str, facts: str, check: dict[str, Any]) -> str:

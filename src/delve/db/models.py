@@ -116,10 +116,17 @@ class Conversation(Base):
     )
     project_block: Mapped[str | None] = mapped_column(Text)
     project_seen: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # AT1b-2: the handoff the chat started from ("Continue in new chat"); its text is a
+    # part of the pinned block (decision 2788)
+    handoff_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("handoffs.id", ondelete="SET NULL", use_alter=True),
+    )
 
     __table_args__ = (
         CheckConstraint("origin IN ('app','schedule')", name="origin"),
         Index(None, "project_id"),
+        Index(None, "handoff_id"),
     )
 
 
@@ -954,6 +961,9 @@ class ProjectFile(Base):
     summary: Mapped[str | None] = mapped_column(Text)
     cloud: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     always: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    # AT1b-2: a handoff another one replaced - kept and readable, but not in the chats'
+    # file index (decision 2785)
+    superseded: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     snapshot_at: Mapped[datetime | None] = mapped_column(TZ)
     created_by: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
     created_at: Mapped[datetime] = _now()

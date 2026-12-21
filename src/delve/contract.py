@@ -583,7 +583,8 @@ def _projects_shapes() -> dict[str, Any]:
     .../files/{id}/content (raw body) -> project_file (a link's snapshot_at); GET
     .../files/{id} -> the bytes (404 file_no_copy); GET .../files/{id}/text?offset=&limit=
     -> project_file_text (409 no_text unless text_state is ok); PATCH .../files/{id}
-    project_file_patch (always: 409 too_large_for_always over 8000 characters, no_text)
+    project_file_patch (always: 409 too_large_for_always over 8000 characters, no_text;
+    superseded - API 38 - true takes it out of the chats' file index and ends always)
     -> project_file; DELETE -> 204. source: upload | link; text_state: none | pending |
     ok | failed | unsupported (text from text files, PDF, DOCX).
     PR1a-2: GET .../block -> project_block (the block a new agent chat gets: chars, tokens
@@ -609,7 +610,7 @@ def _projects_shapes() -> dict[str, Any]:
     file = ProjectFile(
         id=uuid.UUID(int=12), project_id=pid, name="f", source="upload", disk_name="f",
         mime="text/plain", size_bytes=1, text_state="ok", cloud=False, always=False,
-        created_by="d", created_at=_T, updated_at=_T,
+        superseded=False, created_by="d", created_at=_T, updated_at=_T,
     )  # fmt: skip
 
     block = _keys(
@@ -670,9 +671,19 @@ def _projects_shapes() -> dict[str, Any]:
 
 
 def _handoffs_shapes() -> dict[str, Any]:
-    """AT1 (API 37). POST /api/v1/conversations/{id}/handoff handoff_in (all optional: depth
-    brief | detailed | thorough, default detailed; mode new; language, default Hungarian)
-    -> 202 handoff (queued; 404 not_found, 409 handoff_running | empty_chat). It is
+    """AT1 (API 37, 38). POST /api/v1/conversations/{id}/handoff handoff_in (all optional:
+    depth brief | detailed | thorough, default detailed; mode new | consolidated - API 38,
+    default consolidated when the chat has a previous handoff, the newest one written from
+    it or else the one it started from, and new without one; language, default Hungarian)
+    -> 202 handoff (queued; 404 not_found, 409 handoff_running | empty_chat | no_previous).
+    A consolidated handoff replaces the previous one (previous_id): its kept items keep
+    their numbers, it has a section "10. Lezárt", every open item of the previous one must
+    be under 5 or 10 (the finding open_lost, with the item in closest; thorough's fix round
+    takes it) and what is still in neither is put back under 5 as it stood (restored: how
+    many; the finding becomes open_restored), and the previous one's project file steps
+    back (project_file.superseded). A new chat goes on from a done handoff with chat.send's
+    handoff_id (conversation.handoff_id; the handoff's continued_in is the newest such
+    chat): the handoff's text is a part of the chat's pinned block. It is
     written between runs, one model call a step (handoffs.updated: step of steps): the
     transcript up to the newest message at the request, in parts when it is long (parts:
     how many, null for one), then the handoff, then the machine check (check: count, kinds -
